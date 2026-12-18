@@ -44,7 +44,15 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
  */
 const rooms = new Map();
 
-const ROOM_CODE_CHARS = 'abcdefghjkmnpqrstuvwxyz23456789';
+// Room codes are canonical UPPERCASE (user requirement); lookups are
+// case-insensitive, so old lowercase links/codes keep working.
+const ROOM_CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+
+/** Case-insensitive room lookup: trim + uppercase the given code. */
+function findRoom(rawId) {
+  if (typeof rawId !== 'string') return undefined;
+  return rooms.get(rawId.trim().toUpperCase());
+}
 const VIDEO_EXT_RE = /\.(mp4|webm|mkv|mov|avi|m4v|ogg|ogv|mpeg|mpg)$/i;
 
 const MIME_BY_EXT = {
@@ -155,7 +163,7 @@ const upload = multer({
   storage: multer.diskStorage({
     destination: (req, file, cb) => cb(null, UPLOADS_DIR),
     filename: (req, file, cb) => {
-      const roomId = req.params.id;
+      const roomId = String(req.params.id || '').trim().toUpperCase();
       const ext = path.extname(file.originalname || '').toLowerCase();
       const safeExt = VIDEO_EXT_RE.test(ext) ? ext : '.mp4';
       // Deterministic name: one video file per room, replaced on re-upload.
@@ -184,14 +192,14 @@ app.post('/api/rooms', (req, res) => {
 
 // Room state.
 app.get('/api/rooms/:id', (req, res) => {
-  const room = rooms.get(req.params.id);
+  const room = findRoom(req.params.id);
   if (!room) return res.status(404).json({ error: 'Room not found' });
   res.json(roomInfo(room));
 });
 
 // Upload a video (multipart field "file", plus hostToken to claim host).
 app.post('/api/rooms/:id/video', (req, res) => {
-  const room = rooms.get(req.params.id);
+  const room = findRoom(req.params.id);
   if (!room) return res.status(404).json({ error: 'Room not found' });
 
   upload.single('file')(req, res, (err) => {
@@ -253,7 +261,7 @@ app.post('/api/rooms/:id/video', (req, res) => {
 /* Video serving with HTTP Range support                              */
 /* ------------------------------------------------------------------ */
 app.get('/v/:roomId', (req, res) => {
-  const room = rooms.get(req.params.roomId);
+  const room = findRoom(req.params.roomId);
   if (!room || !room.video) return res.status(404).json({ error: 'No video in this room' });
 
   const filePath = videoFilePath(room);
@@ -367,7 +375,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('room:join', (payload, ack) => {
-    const id = payload && typeof payload.roomId === 'string' ? payload.roomId.trim() : '';
+    const id = payload && typeof payload.roomId === 'string' ? payload.roomId.trim().toUpperCase() : '';
     const name = payload && typeof payload.name === 'string' && payload.name.trim()
       ? payload.name.trim().slice(0, 64)
       : 'Guest';

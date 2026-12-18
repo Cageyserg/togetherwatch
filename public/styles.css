@@ -77,6 +77,7 @@ input[type="text"]:focus, select:focus { outline: 1px solid var(--accent); }
 
 .join-row { display: flex; gap: .5rem; }
 .join-row input { flex: 1; }
+#join-code { text-transform: uppercase; }
 
 button {
   background: var(--bg-input);

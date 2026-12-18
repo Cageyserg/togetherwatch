@@ -552,6 +552,15 @@ btnCreate.addEventListener('click', createRoom);
 btnJoin.addEventListener('click', joinRoom);
 lobbyNameEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') (joinCodeEl.value.trim() ? joinRoom : createRoom)(); });
 joinCodeEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') joinRoom(); });
+// Room codes are uppercase: auto-caps typed/pasted input (caret preserved).
+joinCodeEl.addEventListener('input', () => {
+  const upper = joinCodeEl.value.toUpperCase();
+  if (upper !== joinCodeEl.value) {
+    const { selectionStart, selectionEnd } = joinCodeEl;
+    joinCodeEl.value = upper;
+    joinCodeEl.setSelectionRange(selectionStart, selectionEnd);
+  }
+});
 
 $('btn-copy').addEventListener('click', copyLink);
 $('btn-copy-side').addEventListener('click', copyLink);

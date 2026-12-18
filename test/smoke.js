@@ -86,7 +86,7 @@ async function main() {
       const res = await fetch(`${BASE}/api/rooms`, { method: 'POST' });
       assert.strictEqual(res.status, 200);
       const body = await res.json();
-      assert.ok(/^[a-z2-9]{6}$/.test(body.roomId), `roomId format: ${body.roomId}`);
+      assert.ok(/^[A-Z2-9]{6}$/.test(body.roomId), `roomId format (uppercase): ${body.roomId}`);
       assert.ok(body.hostToken && body.hostToken.length >= 16, 'hostToken present');
       assert.ok(body.joinUrl.includes(body.roomId), 'joinUrl contains roomId');
       roomId = body.roomId;
@@ -102,6 +102,13 @@ async function main() {
       assert.strictEqual(body.video, undefined);
       assert.strictEqual(body.host, null);
       assert.deepStrictEqual(body.participants, []);
+    });
+
+    await step('GET /api/rooms/:id — case-insensitive (lowercase finds the room)', async () => {
+      const res = await fetch(`${BASE}/api/rooms/${roomId.toLowerCase()}`);
+      assert.strictEqual(res.status, 200);
+      const body = await res.json();
+      assert.strictEqual(body.id, roomId);
     });
 
     await step('GET /api/rooms/:id — unknown room → 404', async () => {
@@ -171,6 +178,17 @@ async function main() {
       const st = await roomState(s);
       assert.strictEqual(st.hasVideo, false);
       assert.strictEqual(st.video, null);
+      s.disconnect();
+    });
+
+    await step('room:join by lowercase code finds the room', async () => {
+      const created = await (await fetch(`${BASE}/api/rooms`, { method: 'POST' })).json();
+      assert.ok(created.roomId === created.roomId.toUpperCase(), 'generated code is uppercase');
+      const s = await connect();
+      const joinedP = once(s, 'room:joined');
+      s.emit('room:join', { roomId: created.roomId.toLowerCase(), name: 'Нижний регистр' });
+      const joined = await joinedP;
+      assert.strictEqual(joined.isHost, false);
       s.disconnect();
     });
 
