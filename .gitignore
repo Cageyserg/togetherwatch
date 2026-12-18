@@ -1,0 +1,5 @@
+node_modules/
+uploads/
+.agent-teams/
+*.log
+.DS_Store
