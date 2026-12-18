@@ -230,7 +230,7 @@ async function main() {
       const deniedP = once(watcher, 'control:denied');
       watcher.emit('control:play', { positionMs: 1000, rate: 1 });
       const denied = await deniedP;
-      assert.strictEqual(denied.reason, 'not-host');
+      assert.strictEqual(denied.reason, 'not-host-or-admin');
       const st = await roomState(host);
       assert.strictEqual(st.state, 'idle', 'state unchanged after denied control');
     });
@@ -274,18 +274,84 @@ async function main() {
       assert.strictEqual(st.rate, 2);
     });
 
+    // --- Multi-admin model (t9): host grants playback-control rights. ---
+
+    await step('control:admin from non-host is denied (not-host)', async () => {
+      const deniedP = once(watcher, 'control:denied');
+      watcher.emit('control:admin', { participantId: watcherId, grant: true });
+      const denied = await deniedP;
+      assert.strictEqual(denied.reason, 'not-host');
+    });
+
+    await step('host grants admin to watcher → admins in snapshot', async () => {
+      host.emit('control:admin', { participantId: watcherId, grant: true });
+      const st = await roomState(host);
+      assert.ok(Array.isArray(st.admins), 'snapshot carries admins array');
+      assert.ok(st.admins.includes(watcherId), `admins includes watcher, got ${JSON.stringify(st.admins)}`);
+    });
+
+    await step('admin control:play/pause accepted → state changes', async () => {
+      // State is 'paused' (host paused earlier); admin playback flips it.
+      watcher.emit('control:play', { positionMs: 12500, rate: 2 });
+      let st = await roomState(host);
+      assert.strictEqual(st.state, 'playing', 'admin control:play accepted');
+      assert.ok(Math.abs(st.positionMs - 12500) < 300, `positionMs ~12500, got ${st.positionMs}`);
+      watcher.emit('control:pause', { positionMs: 12600 });
+      st = await roomState(host);
+      assert.strictEqual(st.state, 'paused', 'admin control:pause accepted');
+      assert.ok(Math.abs(st.positionMs - 12600) < 50, `positionMs ~12600, got ${st.positionMs}`);
+    });
+
+    const mallory = await connect();
+    let malloryId;
+    await step('non-admin non-host control denied (not-host-or-admin)', async () => {
+      const joinedP = once(mallory, 'room:joined');
+      mallory.emit('room:join', { roomId, name: 'Маллори' });
+      malloryId = (await joinedP).participantId;
+      const deniedP = once(mallory, 'control:denied');
+      mallory.emit('control:seek', { positionMs: 13000 });
+      const denied = await deniedP;
+      assert.strictEqual(denied.reason, 'not-host-or-admin');
+      const st = await roomState(host);
+      assert.strictEqual(st.state, 'paused');
+      assert.ok(Math.abs(st.positionMs - 12600) < 50, 'position unchanged after denied seek');
+    });
+
+    await step('host revokes admin → control denied again', async () => {
+      host.emit('control:admin', { participantId: watcherId, grant: false });
+      const st = await roomState(host);
+      assert.ok(!st.admins.includes(watcherId), `admins no longer includes watcher, got ${JSON.stringify(st.admins)}`);
+      const deniedP = once(watcher, 'control:denied');
+      watcher.emit('control:play', { positionMs: 14000, rate: 2 });
+      assert.strictEqual((await deniedP).reason, 'not-host-or-admin');
+    });
+
+    await step('admin disconnect → removed from admins', async () => {
+      host.emit('control:admin', { participantId: malloryId, grant: true });
+      let st = await roomState(host);
+      assert.ok(st.admins.includes(malloryId), 'mallory granted admin');
+      mallory.disconnect();
+      await sleep(300);
+      st = await roomState(host);
+      assert.ok(!st.admins.includes(malloryId), `mallory purged from admins on disconnect, got ${JSON.stringify(st.admins)}`);
+    });
+
     await step('control:transfer moves host rights', async () => {
+      // Granted rights survive a transfer.
+      host.emit('control:admin', { participantId: watcherId, grant: true });
       const transferP = once(watcher, 'room:event');
       host.emit('control:transfer', { participantId: watcherId });
       const ev = await transferP;
       assert.strictEqual(ev.type, 'control-transfer');
       assert.strictEqual(ev.newHost.id, watcherId);
       assert.strictEqual(ev.newHost.name, 'Боб');
+      const stT = await roomState(host);
+      assert.ok(stT.admins.includes(watcherId), 'transfer does not reset granted admins');
 
-      // Old host is now denied; new host's controls are accepted.
+      // Old host (Алиса, no admin rights) is now denied; new host's controls accepted.
       const deniedP = once(host, 'control:denied');
       host.emit('control:play', { positionMs: 13000, rate: 2 });
-      assert.strictEqual((await deniedP).reason, 'not-host');
+      assert.strictEqual((await deniedP).reason, 'not-host-or-admin');
 
       watcher.emit('control:seek', { positionMs: 14000 });
       const st = await roomState(host);
@@ -313,9 +379,10 @@ async function main() {
       const p = once(host, 'room:state');
       host.emit('sync:request');
       const st = await p;
-      for (const key of ['state', 'positionMs', 'rate', 'serverTs', 'host', 'participants']) {
+      for (const key of ['state', 'positionMs', 'rate', 'serverTs', 'host', 'participants', 'admins']) {
         assert.ok(key in st, `snapshot has ${key}`);
       }
+      assert.ok(Array.isArray(st.admins));
       assert.ok(Array.isArray(st.participants));
       assert.ok(st.participants.every((p) => 'id' in p && 'name' in p && 'isHost' in p));
     });
@@ -326,6 +393,7 @@ async function main() {
       assert.strictEqual(body.video.name, 'clip.mp4');
       assert.ok(['idle', 'playing', 'paused'].includes(body.state));
       assert.ok(body.host, 'host exists');
+      assert.ok(Array.isArray(body.admins), 'HTTP room view carries admins');
     });
 
     host.disconnect();

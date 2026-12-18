@@ -40,6 +40,8 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
  *   updatedAt: number
  *   participants: Map<socketId, { id, name, joinedAt }>
  *   sockets: Map<socketId, Socket>
+ *   admins: Set<socketId>   participants with playback-control rights,
+ *                           granted/revoked by the host via 'control:admin'
  * }
  */
 const rooms = new Map();
@@ -94,6 +96,7 @@ function createRoom() {
     updatedAt: Date.now(),
     participants: new Map(),
     sockets: new Map(),
+    admins: new Set(),
   };
   rooms.set(room.id, room);
   return room;
@@ -117,6 +120,7 @@ function roomSnapshot(room) {
     hasVideo: !!room.video,
     video: room.video ? { name: room.video.name, size: room.video.size, mime: room.video.mime } : null,
     host: room.host ? { id: room.host.id, name: room.host.name } : null,
+    admins: [...room.admins],
     participants: [...room.participants.values()].map((p) => ({
       id: p.id,
       name: p.name,
@@ -135,6 +139,7 @@ function roomInfo(room) {
     rate: room.rate,
     updatedAt: room.updatedAt,
     host: room.host ? { id: room.host.id, name: room.host.name } : null,
+    admins: [...room.admins],
     participants: [...room.participants.values()].map((p) => ({
       id: p.id,
       name: p.name,
@@ -364,6 +369,7 @@ io.on('connection', (socket) => {
     if (!room) return;
     room.participants.delete(socket.id);
     room.sockets.delete(socket.id);
+    room.admins.delete(socket.id);
     io.to(roomId).emit('room:event', { type: 'leave', participant: { id: socket.id } });
 
     // Host left: rights pass to the first remaining participant (by join time).
@@ -421,6 +427,7 @@ io.on('connection', (socket) => {
       participantId: socket.id,
       isHost,
       host: snap.host,
+      admins: snap.admins,
       participants: snap.participants,
     });
     if (typeof ack === 'function') ack({ ok: true, participantId: socket.id });
@@ -437,12 +444,13 @@ io.on('connection', (socket) => {
     if (!prev) return;
     prev.participants.delete(sock.id);
     prev.sockets.delete(sock.id);
+    prev.admins.delete(sock.id);
     io.to(roomId).emit('room:event', { type: 'leave', participant: { id: sock.id } });
     if (prev.host && prev.host.id === sock.id) transferToFirstRemaining(prev);
     else io.to(roomId).emit('room:state', roomSnapshot(prev));
   }
 
-  /** Control events are accepted only from the current host. */
+  /** Host-only events (control:transfer, control:admin). */
   function hostGuard(fn) {
     return (payload) => {
       if (!roomId) return;
@@ -457,13 +465,28 @@ io.on('connection', (socket) => {
     };
   }
 
+  /** Playback controls: accepted from the host OR a granted admin. */
+  function controlGuard(fn) {
+    return (payload) => {
+      if (!roomId) return;
+      const room = rooms.get(roomId);
+      if (!room) return;
+      const isHost = !!(room.host && room.host.id === socket.id);
+      if (!isHost && !room.admins.has(socket.id)) {
+        socket.emit('control:denied', { reason: 'not-host-or-admin' });
+        return;
+      }
+      fn(room, payload);
+    };
+  }
+
   function broadcastControl(room, type, extra) {
     room.updatedAt = Date.now();
     io.to(roomId).emit('room:state', roomSnapshot(room));
     io.to(roomId).emit('room:event', Object.assign({ type }, extra || {}));
   }
 
-  socket.on('control:play', hostGuard((room, payload) => {
+  socket.on('control:play', controlGuard((room, payload) => {
     const positionMs = toMs(payload && payload.positionMs, room);
     const rate = toRate(payload && payload.rate, room);
     room.state = 'playing';
@@ -473,20 +496,20 @@ io.on('connection', (socket) => {
     broadcastControl(room, 'control:play', { positionMs: room.positionMs, rate, serverTs: room.serverTs });
   }));
 
-  socket.on('control:pause', hostGuard((room, payload) => {
+  socket.on('control:pause', controlGuard((room, payload) => {
     room.state = 'paused';
     room.positionMs = toMs(payload && payload.positionMs, room);
     room.serverTs = Date.now();
     broadcastControl(room, 'control:pause', { positionMs: room.positionMs, serverTs: room.serverTs });
   }));
 
-  socket.on('control:seek', hostGuard((room, payload) => {
+  socket.on('control:seek', controlGuard((room, payload) => {
     room.positionMs = toMs(payload && payload.positionMs, room);
     room.serverTs = Date.now();
     broadcastControl(room, 'control:seek', { positionMs: room.positionMs, serverTs: room.serverTs });
   }));
 
-  socket.on('control:rate', hostGuard((room, payload) => {
+  socket.on('control:rate', controlGuard((room, payload) => {
     room.rate = toRate(payload && payload.rate, room);
     room.serverTs = Date.now();
     broadcastControl(room, 'control:rate', { rate: room.rate, serverTs: room.serverTs });
@@ -505,6 +528,22 @@ io.on('connection', (socket) => {
       type: 'control-transfer',
       newHost: { id: room.host.id, name: room.host.name },
     });
+    io.to(roomId).emit('room:state', roomSnapshot(room));
+  }));
+
+  // Grant/revoke playback-control rights. Host-only; the host always
+  // controls playback, admins are additive. Leaving the room removes the
+  // participant from admins (see disconnect/leaveCurrentRoom).
+  socket.on('control:admin', hostGuard((room, payload) => {
+    const targetId = payload && typeof payload.participantId === 'string' ? payload.participantId : null;
+    const grant = !!(payload && payload.grant === true);
+    if (!targetId || !room.participants.has(targetId)) {
+      socket.emit('control:denied', { reason: 'unknown-participant' });
+      return;
+    }
+    if (grant) room.admins.add(targetId);
+    else room.admins.delete(targetId);
+    room.updatedAt = Date.now();
     io.to(roomId).emit('room:state', roomSnapshot(room));
   }));
 
