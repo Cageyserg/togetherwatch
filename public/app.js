@@ -11,7 +11,9 @@
  *     POST /api/rooms/:id/video  -> multipart (file + hostToken), прогресс через XHR
  *     GET  /v/:roomId            -> видео с поддержкой HTTP Range
  *   socket.io:
- *     -> 'room:join' {roomId, name}
+ *     -> 'room:join' {roomId, name, hostToken?} — hostToken передаёт только создатель
+ *        комнаты (если известен): сервер назначает хоста с реальным socket.id
+ *        только при совпадении токена. Зрители поле не передают.
  *     -> 'control:play' {positionMs, rate} | 'control:pause' {positionMs}
  *     -> 'control:seek' {positionMs} | 'control:rate' {rate}
  *     -> 'control:transfer' {participantId} | 'sync:request'
@@ -400,23 +402,33 @@ function connectSocket(roomId, name) {
 
   socket.on('connect', () => {
     connStatusEl.textContent = '';
-    // (Пере)подключаемся к комнате — сервер привяжет нового participantId к socket.id
-    socket.emit('room:join', { roomId, name });
+    // (Пере)подключаемся к комнате — сервер привяжет нового participantId к socket.id.
+    // Хост-логика: если hostToken известен (создатель комнаты, в т.ч. после
+    // перезагрузки страницы — токен восстанавливается из sessionStorage),
+    // передаём его при join: сервер назначает хоста с реальным socket.id
+    // только при совпадении токена. Зрители без токена поле не передают.
+    const joinPayload = { roomId, name };
+    const token = S.hostToken || sessionStorage.getItem(`tw_hostToken_${roomId}`);
+    if (token) joinPayload.hostToken = token;
+    socket.emit('room:join', joinPayload);
   });
 
   socket.on('disconnect', () => {
     connStatusEl.textContent = 'Соединение потеряно, переподключение…';
   });
 
-  // 'room:joined' возвращает participantId и isHost
+  // 'room:joined' возвращает participantId и isHost (а также начальный снапшот)
   socket.on('room:joined', (data) => {
     S.participantId = data.participantId;
     S.isHost = !!data.isHost;
     if (data.host) S.host = data.host;
     if (Array.isArray(data.participants)) S.participants = data.participants;
+    // Начальный снапшот из room:joined применяем сразу — контролы хоста
+    // активируются по isHost, плеер встаёт на позицию сервера.
+    if (typeof data.state === 'string') applySnapshotToPlayer(data);
 
     showRoomScreen();
-    // Снапшот с позицией придёт в 'room:state' — запрашиваем сразу,
+    // Снапшот с позицией придёт и в 'room:state' — запрашиваем дополнительно,
     // чтобы поздний подключившийся попал на ту же позицию.
     socket.emit('sync:request');
     fetchRoomState(); // HTTP-фallback для hasVideo/участников
