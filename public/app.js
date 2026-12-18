@@ -51,6 +51,7 @@ const S = {
   hasVideoFetchTried: false, // фallback-загрузка уже выполнена (один раз)
   snap: null,             // последний снапшот {state, positionMs, rate, serverTs}
   socket: null,
+  autoConnecting: false,  // идёт автоподключение по ?room=CODE (refresh страницы)
   watchdogTimer: null,
   durationSec: 0,         // реальная длительность видео из метаданных
   videoSrcSet: false,
@@ -132,6 +133,27 @@ async function copyLink() {
     btn.textContent = 'Скопировано!';
     setTimeout(() => { btn.textContent = old; }, 1500);
   }
+}
+
+// ---------------------- Сессия: имя участника (sessionStorage) ----------------------
+// Имя запоминается per-комнату + общий fallback на последнее, чтобы refresh
+// страницы не выкидывал из комнаты: при ?room=CODE с известным именем клиент
+// подключается автоматически, без показа лобби.
+
+const LAST_NAME_KEY = 'tw_lastName';
+const nameKey = (roomId) => `tw_name_${roomId}`;
+
+function rememberName(roomId, name) {
+  try {
+    sessionStorage.setItem(LAST_NAME_KEY, name);
+    if (roomId) sessionStorage.setItem(nameKey(roomId), name);
+  } catch { /* приватный режим: sessionStorage недоступен */ }
+}
+
+function knownName(roomId) {
+  try {
+    return sessionStorage.getItem(nameKey(roomId)) || sessionStorage.getItem(LAST_NAME_KEY) || '';
+  } catch { return ''; }
 }
 
 // =====================================================================
@@ -408,7 +430,8 @@ function connectSocket(roomId, name) {
   S.socket = socket;
 
   socket.on('connect', () => {
-    connStatusEl.textContent = '';
+    connStatusEl.textContent = 'Подключено';
+    connStatusEl.className = 'online';
     // (Пере)подключаемся к комнате — сервер привяжет нового participantId к socket.id.
     // Хост-логика: если hostToken известен (создатель комнаты, в т.ч. после
     // перезагрузки страницы — токен восстанавливается из sessionStorage),
@@ -421,11 +444,14 @@ function connectSocket(roomId, name) {
   });
 
   socket.on('disconnect', () => {
-    connStatusEl.textContent = 'Соединение потеряно, переподключение…';
+    if (!S.socket) return; // отключились намеренно (например, ошибка входа) — статус уже сброшен
+    connStatusEl.textContent = 'Переподключение…';
+    connStatusEl.className = 'reconnecting';
   });
 
   // 'room:joined' возвращает participantId и isHost (а также начальный снапшот)
   socket.on('room:joined', (data) => {
+    S.autoConnecting = false;
     S.participantId = data.participantId;
     S.isHost = !!data.isHost;
     if (data.host) S.host = data.host;
@@ -477,6 +503,24 @@ function connectSocket(roomId, name) {
     }
   });
 
+  // Ошибка входа в комнату (например, ссылка устарела): возвращаемся в лобби
+  // и показываем причину — и при автоподключении, и при ручном входе.
+  socket.on('error:room', (err) => {
+    const raw = (err && err.error) || '';
+    const msg = raw === 'Room not found'
+      ? 'Комната не найдена. Возможно, ссылка устарела.'
+      : (raw || 'Не удалось подключиться к комнате.');
+    stopWatchdog();
+    if (S.socket) { S.socket.disconnect(); S.socket = null; }
+    S.autoConnecting = false;
+    connStatusEl.textContent = '';
+    connStatusEl.className = 'muted';
+    if (S.roomId) joinCodeEl.value = S.roomId;
+    roomEl.hidden = true;
+    lobbyEl.hidden = false;
+    showLobbyError(msg);
+  });
+
   socket.on('control:denied', () => {
     showRoomError('Управлять воспроизведением может только хост.');
   });
@@ -526,6 +570,7 @@ async function createRoom() {
     // переживает перезагрузку вкладки, но не остаётся в истории браузера.
     S.hostToken = data.hostToken || null;
     if (S.hostToken) sessionStorage.setItem(`tw_hostToken_${data.roomId}`, S.hostToken);
+    rememberName(data.roomId, name);
 
     connectSocket(data.roomId, name);
   } catch (err) {
@@ -541,6 +586,7 @@ function joinRoom() {
   if (!code) { showLobbyError('Введите код комнаты.'); return; }
   showLobbyError('');
   S.hostToken = sessionStorage.getItem(`tw_hostToken_${code}`) || null;
+  rememberName(code, name);
   connectSocket(code, name);
 }
 
@@ -634,8 +680,26 @@ videoEl.addEventListener('error', () => {
 (function init() {
   const params = new URLSearchParams(location.search);
   const room = (params.get('room') || '').trim().toUpperCase();
-  if (room) {
-    joinCodeEl.value = room;
+  if (!room) return;
+
+  joinCodeEl.value = room;
+  const name = knownName(room);
+
+  if (name) {
+    // Refresh страницы с ?room=CODE: имя для комнаты уже известно —
+    // автоподключение без показа лобби. hostToken (если мы создатель)
+    // connectSocket подхватит из sessionStorage — сервер вернёт isHost=true.
+    S.autoConnecting = true;
+    S.roomId = room;
+    roomCodeEl.textContent = room;
+    roomCodeSideEl.textContent = room;
+    connStatusEl.textContent = 'Подключение…';
+    connStatusEl.className = 'connecting';
+    lobbyEl.hidden = true;
+    roomEl.hidden = false;
+    connectSocket(room, name);
+  } else {
+    // Друг открыл ссылку впервые — лобби с префиллом кода.
     lobbyNoteEl.hidden = false;
     lobbyNoteEl.textContent = `Вы открыли ссылку на комнату ${room}. Введите имя, чтобы подключиться.`;
     lobbyNameEl.focus();
