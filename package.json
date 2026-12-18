@@ -1,0 +1,19 @@
+{
+  "name": "togetherwatch",
+  "version": "1.0.0",
+  "description": "Watch party: synchronized video playback with server as the authoritative source",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/smoke.js"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "express": "^4.21.2",
+    "multer": "^1.4.5-lts.1",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.1"
+  }
+}
