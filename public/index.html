@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TogetherWatch — совместный просмотр видео</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app">
+
+    <!-- ======================= ЛОББИ ======================= -->
+    <section id="lobby" class="screen">
+      <div class="lobby-inner">
+        <h1>TogetherWatch</h1>
+        <p class="subtitle">Совместный просмотр видео: все подключившиеся смотрят один и тот же момент синхронно.</p>
+
+        <div class="card">
+          <label for="lobby-name">Ваше имя</label>
+          <input id="lobby-name" type="text" maxlength="24" placeholder="Например, Саша" autocomplete="off">
+
+          <div class="lobby-actions">
+            <button id="btn-create" class="primary">Создать комнату</button>
+            <div class="join-row">
+              <input id="join-code" type="text" maxlength="12" placeholder="Код комнаты" autocomplete="off">
+              <button id="btn-join">Присоединиться</button>
+            </div>
+          </div>
+
+          <p id="lobby-note" class="note" hidden></p>
+          <p id="lobby-error" class="error" hidden></p>
+        </div>
+
+        <p class="footnote">Код комнаты и ссылку можно скопировать и отправить друзьям.</p>
+      </div>
+    </section>
+
+    <!-- ======================= КОМНАТА ======================= -->
+    <section id="room" class="screen" hidden>
+      <header class="room-header">
+        <h2>
+          Комната: <span id="room-code" class="code"></span>
+          <button id="btn-copy" class="ghost" title="Скопировать ссылку на комнату">Копировать ссылку</button>
+        </h2>
+        <span id="conn-status" class="muted"></span>
+      </header>
+
+      <div class="room-body">
+        <main class="room-main">
+
+          <!-- Панель загрузки видео: видна только создателю комнаты (есть hostToken) и пока видео нет -->
+          <div id="upload-panel" class="card" hidden>
+            <h3>Загрузка видео</h3>
+            <p class="muted">Видео в комнате ещё нет. Загрузить его может только создатель комнаты.</p>
+            <input type="file" id="video-file" accept="video/*">
+            <div class="upload-row">
+              <button id="btn-upload" class="primary" disabled>Загрузить видео</button>
+              <progress id="upload-progress" max="100" value="0" hidden></progress>
+            </div>
+            <p id="upload-status" class="muted"></p>
+          </div>
+
+          <!-- Ожидание видео (для зрителей, пока хост не загрузил) -->
+          <p id="waiting-video" class="card muted" hidden>Ожидаем, пока хост загрузит видео…</p>
+
+          <!-- Плеер -->
+          <div id="player-panel" hidden>
+            <video id="video" playsinline preload="auto"></video>
+
+            <div id="controls" class="card controls">
+              <button id="btn-play" class="ctrl primary" title="Воспроизвести">▶</button>
+              <span id="time-label" class="time">0:00 / 0:00</span>
+              <input id="seek-bar" type="range" min="0" max="1000" value="0" step="1" title="Перемотка">
+              <select id="rate-select" title="Скорость воспроизведения">
+                <option value="0.5">0.5×</option>
+                <option value="0.75">0.75×</option>
+                <option value="1" selected>1×</option>
+                <option value="1.25">1.25×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2×</option>
+              </select>
+              <button id="btn-mute" class="ctrl ghost" title="Звук (локально)">🔊</button>
+            </div>
+
+            <!-- Подпись о хосте: у зрителей контролы отключены -->
+            <p id="host-label" class="muted"></p>
+          </div>
+        </main>
+
+        <aside class="room-side">
+          <div class="card">
+            <h3>Участники <span id="participants-count" class="muted"></span></h3>
+            <ul id="participant-list"></ul>
+          </div>
+          <div class="card">
+            <h3>Пригласить</h3>
+            <p class="muted">Отправьте друзьям ссылку или код комнаты:</p>
+            <p><span id="room-code-side" class="code"></span></p>
+            <button id="btn-copy-side" class="ghost">Копировать ссылку</button>
+          </div>
+        </aside>
+      </div>
+
+      <p id="room-error" class="error room-error" hidden></p>
+    </section>
+
+  </div>
+
+  <!-- socket.io-client отдаётся самим сервером (без CDN и сборщиков) -->
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

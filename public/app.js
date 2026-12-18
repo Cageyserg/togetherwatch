@@ -1,0 +1,615 @@
+'use strict';
+
+/* =====================================================================
+ * TogetherWatch — клиент watch-party.
+ * Vanilla JS + socket.io-client, без сборщиков.
+ *
+ * Протокол (зафиксирован серверной задачей t1):
+ *   HTTP:
+ *     POST /api/rooms            -> { roomId, joinUrl, hostToken }
+ *     GET  /api/rooms/:id        -> состояние комнаты
+ *     POST /api/rooms/:id/video  -> multipart (file + hostToken), прогресс через XHR
+ *     GET  /v/:roomId            -> видео с поддержкой HTTP Range
+ *   socket.io:
+ *     -> 'room:join' {roomId, name}
+ *     -> 'control:play' {positionMs, rate} | 'control:pause' {positionMs}
+ *     -> 'control:seek' {positionMs} | 'control:rate' {rate}
+ *     -> 'control:transfer' {participantId} | 'sync:request'
+ *     <- 'room:joined' {participantId, isHost, ...}
+ *     <- 'room:state'  снапшот {state, positionMs, rate, serverTs, host, participants, ...}
+ *     <- 'room:event'  {type:'join'|'leave'|'video:ready'|'control-transfer', ...}
+ *     <- 'control:denied'
+ *
+ * Хост-модель: контролы play/pause/seek/rate активны ТОЛЬКО у хоста
+ * (isHost === true). Зрители ничего не отправляют.
+ *
+ * СИНХРОНИЗАЦИЯ (авторитет — сервер, его часы в serverTs):
+ *   pos = positionMs + (state==='playing' ? (Date.now() - serverTs) * rate : 0)
+ *   Если |video.currentTime*1000 - pos| > 400 мс — переставляем video.currentTime.
+ *   Снапшот применяется при подключении, на 'video:ready' и на эхо 'room:state'.
+ *   Watchdog: каждые 5 секунд 'sync:request' + локальная коррация расхождения.
+ * ===================================================================== */
+
+const SYNC_TOLERANCE_MS = 400;      // порог коррации позиции, мс
+const WATCHDOG_INTERVAL_MS = 5000;  // период запроса синхронизации
+
+// ---------------------- Состояние ----------------------
+
+const S = {
+  roomId: null,
+  hostToken: null,        // есть только у создателя комнаты (нужен для загрузки видео)
+  name: '',
+  participantId: null,
+  isHost: false,
+  host: null,             // {id, name} — текущий хост комнаты
+  participants: [],       // [{id, name, isHost}]
+  hasVideo: false,
+  videoInfo: null,        // {name, size, mime}
+  snap: null,             // последний снапшот {state, positionMs, rate, serverTs}
+  socket: null,
+  watchdogTimer: null,
+  durationSec: 0,         // реальная длительность видео из метаданных
+  videoSrcSet: false,
+};
+
+// ---------------------- DOM ----------------------
+
+const $ = (id) => document.getElementById(id);
+
+const lobbyEl = $('lobby');
+const roomEl = $('room');
+const lobbyNameEl = $('lobby-name');
+const joinCodeEl = $('join-code');
+const lobbyErrorEl = $('lobby-error');
+const lobbyNoteEl = $('lobby-note');
+const btnCreate = $('btn-create');
+const btnJoin = $('btn-join');
+
+const roomCodeEl = $('room-code');
+const roomCodeSideEl = $('room-code-side');
+const connStatusEl = $('conn-status');
+const uploadPanelEl = $('upload-panel');
+const waitingVideoEl = $('waiting-video');
+const playerPanelEl = $('player-panel');
+const videoEl = $('video');
+const btnPlay = $('btn-play');
+const timeLabelEl = $('time-label');
+const seekBarEl = $('seek-bar');
+const rateSelectEl = $('rate-select');
+const btnMute = $('btn-mute');
+const hostLabelEl = $('host-label');
+const videoFileEl = $('video-file');
+const btnUpload = $('btn-upload');
+const uploadProgressEl = $('upload-progress');
+const uploadStatusEl = $('upload-status');
+const participantListEl = $('participant-list');
+const participantsCountEl = $('participants-count');
+const roomErrorEl = $('room-error');
+
+// ---------------------- Утилиты ----------------------
+
+function showLobbyError(msg) {
+  lobbyErrorEl.textContent = msg;
+  lobbyErrorEl.hidden = !msg;
+}
+
+function showRoomError(msg) {
+  roomErrorEl.textContent = msg;
+  roomErrorEl.hidden = !msg;
+}
+
+function fmtTime(sec) {
+  if (!isFinite(sec) || sec < 0) sec = 0;
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function roomUrl() {
+  return `${location.origin}${location.pathname}?room=${encodeURIComponent(S.roomId)}`;
+}
+
+async function copyLink() {
+  const url = roomUrl();
+  try {
+    await navigator.clipboard.writeText(url);
+  } catch {
+    // Фallback для http/старых браузеров: временный textarea + execCommand
+    const ta = document.createElement('textarea');
+    ta.value = url;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+  const btn = document.activeElement;
+  if (btn && btn.tagName === 'BUTTON') {
+    const old = btn.textContent;
+    btn.textContent = 'Скопировано!';
+    setTimeout(() => { btn.textContent = old; }, 1500);
+  }
+}
+
+// =====================================================================
+//  СИНХРОНИЗАЦИЯ
+// =====================================================================
+
+/**
+ * Ожидаемая позиция (мс) из снапшота сервера.
+ * Формула из протокола: pos = positionMs + (playing ? (now - serverTs) * rate : 0).
+ * Дата берётся локальная: сервер и клиент на одной машине/сети, а расхождение
+ * всё равно корригируется watchdog'ом (порог 400 мс).
+ */
+function expectedPositionMs(snap) {
+  if (!snap) return 0;
+  let pos = snap.positionMs || 0;
+  if (snap.state === 'playing') {
+    pos += (Date.now() - (snap.serverTs || Date.now())) * (snap.rate || 1);
+  }
+  return clampPosMs(pos);
+}
+
+/** Учитываем реальную длительность видео из метаданных (clamp позиции). */
+function clampPosMs(posMs) {
+  const durMs = S.durationSec > 0 ? S.durationSec * 1000 : Infinity;
+  return Math.max(0, Math.min(posMs, durMs));
+}
+
+/**
+ * Применить снапшот к плееру: корригировать позицию только если
+ * расхождение больше SYNC_TOLERANCE_MS (иначе не дёргаем картинку).
+ */
+function applySnapshotToPlayer(snap) {
+  if (!snap) return;
+  S.snap = snap;
+
+  const posMs = expectedPositionMs(snap);
+  const curMs = videoEl.currentTime * 1000;
+  const atEnd = S.durationSec > 0 && posMs >= S.durationSec * 1000 - 60;
+
+  if (Math.abs(curMs - posMs) > SYNC_TOLERANCE_MS) {
+    videoEl.currentTime = posMs / 1000;
+  }
+  if (snap.state === 'playing') {
+    // Не автозапускаем, если видео уже доиграло до конца.
+    if (!atEnd && videoEl.paused) {
+      videoEl.play().catch(() => {});
+    }
+  } else if (!videoEl.paused) {
+    videoEl.pause();
+  }
+  videoEl.playbackRate = snap.rate || 1;
+  if (parseFloat(rateSelectEl.value) !== (snap.rate || 1)) {
+    rateSelectEl.value = String(snap.rate || 1);
+  }
+}
+
+/**
+ * Действие хоста: отправить на сервер + применить локально сразу (optimistic).
+ * Эхо 'room:state' от сервера всё равно применится и уточнит позицию.
+ */
+function hostAction(event, payload, optimisticSnap) {
+  if (!S.isHost || !S.socket) return;
+  S.socket.emit(event, payload);
+  applySnapshotToPlayer(optimisticSnap);
+}
+
+function hostPlay() {
+  const positionMs = Math.round(videoEl.currentTime * 1000);
+  const rate = parseFloat(rateSelectEl.value) || 1;
+  hostAction('control:play', { positionMs, rate },
+    { state: 'playing', positionMs, rate, serverTs: Date.now() });
+}
+
+function hostPause() {
+  const positionMs = Math.round(videoEl.currentTime * 1000);
+  hostAction('control:pause', { positionMs },
+    { state: 'paused', positionMs, rate: parseFloat(rateSelectEl.value) || 1, serverTs: Date.now() });
+}
+
+function hostSeek(positionMs) {
+  const playing = !videoEl.ended && (S.snap ? S.snap.state === 'playing' : !videoEl.paused);
+  hostAction('control:seek', { positionMs },
+    { state: playing ? 'playing' : 'paused', positionMs, rate: parseFloat(rateSelectEl.value) || 1, serverTs: Date.now() });
+}
+
+function hostRate(rate) {
+  const positionMs = Math.round(videoEl.currentTime * 1000);
+  const playing = S.snap ? S.snap.state === 'playing' : !videoEl.paused;
+  hostAction('control:rate', { rate },
+    { state: playing ? 'playing' : 'paused', positionMs, rate, serverTs: Date.now() });
+}
+
+/** Снапшот из комнаты: обновить данные + контролы + применить к плееру. */
+function onSnapshot(snap) {
+  if (!snap) return;
+
+  if (typeof snap.state === 'string') {
+    applySnapshotToPlayer(snap);
+  }
+  if (snap.host) {
+    S.host = snap.host;
+    // Хост-логика: контролы активны только если participantId совпадает с host.id
+    S.isHost = !!(S.participantId && snap.host.id === S.participantId);
+  }
+  if (Array.isArray(snap.participants)) {
+    S.participants = snap.participants;
+  }
+  if (typeof snap.hasVideo === 'boolean') {
+    setHasVideo(snap.hasVideo, snap.video || null);
+  }
+  renderHostLabel();
+  renderControls();
+  renderParticipants();
+}
+
+/** Watchdog: каждые 5 сек запрашиваем состояние у сервера и коррируем расхождение. */
+function startWatchdog() {
+  stopWatchdog();
+  S.watchdogTimer = setInterval(() => {
+    if (!S.socket || !S.socket.connected) return;
+    S.socket.emit('sync:request');            // сервер ответит 'room:state'
+    if (S.snap) applySnapshotToPlayer(S.snap); // локальная коррация > 400 мс
+  }, WATCHDOG_INTERVAL_MS);
+}
+
+function stopWatchdog() {
+  if (S.watchdogTimer) { clearInterval(S.watchdogTimer); S.watchdogTimer = null; }
+}
+
+// =====================================================================
+//  ХОСТ-ЛОГИКА (рендер контролов и списка участников)
+// =====================================================================
+
+/**
+ * Контролы плеера активны ТОЛЬКО если isHost === true.
+ * У зрителей контролы disabled + подпись 'Управляет: <имя хоста>'.
+ */
+function renderControls() {
+  const host = S.isHost;
+  btnPlay.disabled = !host;
+  seekBarEl.disabled = !host;
+  rateSelectEl.disabled = !host;
+  btnPlay.title = host ? 'Воспроизвести/пауза' : 'Управляет хост';
+}
+
+function renderHostLabel() {
+  if (!S.hasVideo) { hostLabelEl.textContent = ''; return; }
+  if (S.isHost) {
+    hostLabelEl.textContent = 'Вы управляете воспроизведением (вы — хост).';
+  } else if (S.host && S.host.name) {
+    hostLabelEl.textContent = `Управляет: ${S.host.name}`;
+  } else {
+    hostLabelEl.textContent = 'Управление не назначено.';
+  }
+}
+
+function renderParticipants() {
+  participantListEl.innerHTML = '';
+  participantsCountEl.textContent = S.participants.length ? `(${S.participants.length})` : '';
+
+  for (const p of S.participants) {
+    const li = document.createElement('li');
+
+    const name = document.createElement('span');
+    name.className = 'p-name';
+    name.textContent = p.name || 'Без имени';
+    li.appendChild(name);
+
+    if (p.isHost || (S.host && p.id === S.host.id)) {
+      const badge = document.createElement('span');
+      badge.className = 'badge host';
+      badge.textContent = 'хост';
+      li.appendChild(badge);
+    }
+    if (p.id === S.participantId) {
+      const you = document.createElement('span');
+      you.className = 'badge you';
+      you.textContent = 'вы';
+      li.appendChild(you);
+    }
+
+    // Кнопка 'Передать управление' видна только текущему хосту — возле других участников.
+    if (S.isHost && p.id !== S.participantId) {
+      const btn = document.createElement('button');
+      btn.className = 'transfer-btn';
+      btn.textContent = 'Передать управление';
+      btn.addEventListener('click', () => {
+        // control:transfer — только от текущего хоста; сервер примет, если participantId верный
+        S.socket.emit('control:transfer', { participantId: p.id });
+      });
+      li.appendChild(btn);
+    }
+
+    participantListEl.appendChild(li);
+  }
+}
+
+// =====================================================================
+//  ВИДЕО: загрузка и переключение панелей
+// =====================================================================
+
+function setHasVideo(hasVideo, videoInfo) {
+  S.hasVideo = hasVideo;
+  if (videoInfo) S.videoInfo = videoInfo;
+
+  uploadPanelEl.hidden = !(hasVideo === false && S.hostToken);
+  waitingVideoEl.hidden = !(hasVideo === false && !S.hostToken);
+  playerPanelEl.hidden = !hasVideo;
+
+  if (hasVideo && !S.videoSrcSet) {
+    // Раздача видео через HTTP Range на /v/:roomId
+    videoEl.src = `/v/${encodeURIComponent(S.roomId)}`;
+    S.videoSrcSet = true;
+    videoEl.load();
+  }
+  renderHostLabel();
+}
+
+/** Загрузка видео создателем комнаты: POST /api/rooms/:id/video (file + hostToken), прогресс через XHR. */
+function uploadVideo(file) {
+  const fd = new FormData();
+  fd.append('file', file);
+  fd.append('hostToken', S.hostToken);
+
+  btnUpload.disabled = true;
+  uploadProgressEl.hidden = false;
+  uploadProgressEl.value = 0;
+  uploadStatusEl.textContent = 'Загрузка…';
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', `/api/rooms/${encodeURIComponent(S.roomId)}/video`);
+
+  xhr.upload.onprogress = (e) => {
+    if (e.lengthComputable) {
+      uploadProgressEl.value = Math.round((e.loaded / e.total) * 100);
+      uploadStatusEl.textContent = `Загрузка… ${uploadProgressEl.value}%`;
+    }
+  };
+  xhr.onload = () => {
+    btnUpload.disabled = false;
+    if (xhr.status >= 200 && xhr.status < 300) {
+      uploadStatusEl.textContent = 'Видео загружено!';
+      // Сервер разошлёт 'video:ready' всем; применём снапшот локально на всякий случай.
+      S.socket && S.socket.emit('sync:request');
+    } else {
+      let msg = `Ошибка загрузки (HTTP ${xhr.status})`;
+      try { msg = (JSON.parse(xhr.responseText).error) || msg; } catch {}
+      uploadStatusEl.textContent = msg;
+      showRoomError(msg);
+    }
+  };
+  xhr.onerror = () => {
+    btnUpload.disabled = false;
+    uploadStatusEl.textContent = 'Сетевая ошибка при загрузке.';
+    showRoomError('Сетевая ошибка при загрузке видео.');
+  };
+  xhr.send(fd);
+}
+
+// =====================================================================
+//  SOCKET.IO: подключение и события
+// =====================================================================
+
+function connectSocket(roomId, name) {
+  S.roomId = roomId;
+  S.name = name;
+
+  const socket = io();
+  S.socket = socket;
+
+  socket.on('connect', () => {
+    connStatusEl.textContent = '';
+    // (Пере)подключаемся к комнате — сервер привяжет нового participantId к socket.id
+    socket.emit('room:join', { roomId, name });
+  });
+
+  socket.on('disconnect', () => {
+    connStatusEl.textContent = 'Соединение потеряно, переподключение…';
+  });
+
+  // 'room:joined' возвращает participantId и isHost
+  socket.on('room:joined', (data) => {
+    S.participantId = data.participantId;
+    S.isHost = !!data.isHost;
+    if (data.host) S.host = data.host;
+    if (Array.isArray(data.participants)) S.participants = data.participants;
+
+    showRoomScreen();
+    // Снапшот с позицией придёт в 'room:state' — запрашиваем сразу,
+    // чтобы поздний подключившийся попал на ту же позицию.
+    socket.emit('sync:request');
+    fetchRoomState(); // HTTP-фallback для hasVideo/участников
+  });
+
+  // Эхо состояния: применяется ВСЕГДА (и после чужих control-действий, и по sync:request)
+  socket.on('room:state', (snap) => onSnapshot(snap));
+
+  socket.on('room:event', (ev) => {
+    if (!ev || !ev.type) return;
+    switch (ev.type) {
+      case 'join':
+        if (ev.participant && !S.participants.some(p => p.id === ev.participant.id)) {
+          S.participants.push(ev.participant);
+          renderParticipants();
+        }
+        break;
+      case 'leave':
+        S.participants = S.participants.filter(p => p.id !== (ev.participantId || (ev.participant && ev.participant.id)));
+        renderParticipants();
+        break;
+      case 'video:ready':
+        // Видео загрузили все — начинаем синхронно: применяем свежий снапшот.
+        setHasVideo(true, ev.video || null);
+        socket.emit('sync:request');
+        break;
+      case 'control-transfer':
+        // Хост-логика: обновить host/isHost и включить/выключить контролы у всех клиентов.
+        if (ev.newHost) {
+          S.host = ev.newHost;
+          S.isHost = !!(S.participantId && ev.newHost.id === S.participantId);
+          // Отметить хоста в списке участников
+          S.participants = S.participants.map(p => ({ ...p, isHost: p.id === S.host.id }));
+          renderHostLabel();
+          renderControls();
+          renderParticipants();
+        }
+        break;
+    }
+  });
+
+  socket.on('control:denied', () => {
+    showRoomError('Управлять воспроизведением может только хост.');
+  });
+}
+
+/** HTTP-фallback: подтянуть состояние комнаты (hasVideo, участники) через GET /api/rooms/:id. */
+async function fetchRoomState() {
+  try {
+    const res = await fetch(`/api/rooms/${encodeURIComponent(S.roomId)}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (typeof data.hasVideo === 'boolean' && !S.snap) setHasVideo(data.hasVideo, data.video || null);
+    if (data.host) S.host = data.host;
+    if (Array.isArray(data.participants)) S.participants = data.participants;
+    renderHostLabel();
+    renderParticipants();
+  } catch { /* сокет-снапшот приоритетнее */ }
+}
+
+// =====================================================================
+//  ЭКРАНЫ
+// =====================================================================
+
+function showRoomScreen() {
+  lobbyEl.hidden = true;
+  roomEl.hidden = false;
+  roomCodeEl.textContent = S.roomId;
+  roomCodeSideEl.textContent = S.roomId;
+  history.replaceState(null, '', `/?room=${encodeURIComponent(S.roomId)}`);
+  renderControls();
+  renderParticipants();
+  startWatchdog();
+}
+
+// ---------------------- Лобби: создание/вход ----------------------
+
+async function createRoom() {
+  const name = lobbyNameEl.value.trim();
+  if (!name) { showLobbyError('Введите имя.'); return; }
+  showLobbyError('');
+  btnCreate.disabled = true;
+  try {
+    const res = await fetch('/api/rooms', { method: 'POST' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json(); // { roomId, joinUrl, hostToken }
+    // hostToken храним в памяти сессии (sessionStorage) — он нужен для загрузки видео,
+    // переживает перезагрузку вкладки, но не остаётся в истории браузера.
+    S.hostToken = data.hostToken || null;
+    if (S.hostToken) sessionStorage.setItem(`tw_hostToken_${data.roomId}`, S.hostToken);
+
+    connectSocket(data.roomId, name);
+  } catch (err) {
+    showLobbyError('Не удалось создать комнату. Попробуйте ещё раз.');
+    btnCreate.disabled = false;
+  }
+}
+
+function joinRoom() {
+  const name = lobbyNameEl.value.trim();
+  const code = joinCodeEl.value.trim().toUpperCase();
+  if (!name) { showLobbyError('Введите имя.'); return; }
+  if (!code) { showLobbyError('Введите код комнаты.'); return; }
+  showLobbyError('');
+  S.hostToken = sessionStorage.getItem(`tw_hostToken_${code}`) || null;
+  connectSocket(code, name);
+}
+
+// =====================================================================
+//  ОБРАБОТЧИКИ СОБЫТИЙ UI
+// =====================================================================
+
+btnCreate.addEventListener('click', createRoom);
+btnJoin.addEventListener('click', joinRoom);
+lobbyNameEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') (joinCodeEl.value.trim() ? joinRoom : createRoom)(); });
+joinCodeEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') joinRoom(); });
+
+$('btn-copy').addEventListener('click', copyLink);
+$('btn-copy-side').addEventListener('click', copyLink);
+
+// Контролы плеера: работают только для хоста (проверка и в renderControls, и здесь)
+btnPlay.addEventListener('click', () => {
+  if (!S.isHost) return;
+  const playing = S.snap ? S.snap.state === 'playing' : !videoEl.paused;
+  if (playing) hostPause(); else hostPlay();
+});
+
+seekBarEl.addEventListener('input', () => {
+  // Локальный предпросмотр позиции при перетаскивании (хост)
+  if (!S.isHost) return;
+  const posSec = (parseFloat(seekBarEl.value) / 1000) * (S.durationSec || 0);
+  timeLabelEl.textContent = `${fmtTime(posSec)} / ${fmtTime(S.durationSec)}`;
+});
+seekBarEl.addEventListener('change', () => {
+  // Отправляем seek только когда хост отпустил бегунок
+  if (!S.isHost || !S.durationSec) return;
+  hostSeek(Math.round((parseFloat(seekBarEl.value) / 1000) * S.durationSec * 1000));
+});
+
+rateSelectEl.addEventListener('change', () => {
+  if (!S.isHost) return;
+  hostRate(parseFloat(rateSelectEl.value) || 1);
+});
+
+// Звук — локальное действие, не влияет на синхронизацию, доступно всем
+btnMute.addEventListener('click', () => {
+  videoEl.muted = !videoEl.muted;
+  btnMute.textContent = videoEl.muted ? '🔇' : '🔊';
+});
+
+videoFileEl.addEventListener('change', () => {
+  btnUpload.disabled = !videoFileEl.files.length;
+});
+btnUpload.addEventListener('click', () => {
+  const file = videoFileEl.files && videoFileEl.files[0];
+  if (file && S.hostToken) uploadVideo(file);
+});
+
+// ---------------------- События плеера ----------------------
+
+videoEl.addEventListener('loadedmetadata', () => {
+  // Реальная длительность из метаданных — ограничивает позицию при коррации
+  S.durationSec = videoEl.duration || 0;
+  updateTimeLabel();
+  if (S.snap) applySnapshotToPlayer(S.snap); // пересчитать с учётом clamp
+});
+
+videoEl.addEventListener('timeupdate', updateTimeLabel);
+videoEl.addEventListener('durationchange', () => { S.durationSec = videoEl.duration || 0; });
+
+function updateTimeLabel() {
+  timeLabelEl.textContent = `${fmtTime(videoEl.currentTime)} / ${fmtTime(S.durationSec)}`;
+  // Двигаем бегунок, пока хост не перетаскивает его вручную
+  if (S.durationSec > 0 && document.activeElement !== seekBarEl) {
+    seekBarEl.value = String(Math.round((videoEl.currentTime / S.durationSec) * 1000));
+  }
+}
+
+videoEl.addEventListener('error', () => {
+  if (S.hasVideo) showRoomError('Не удалось загрузить видеофайл.');
+});
+
+// =====================================================================
+//  СТАРТ: ссылка /?room=CODE — сразу просим имя и подключаемся
+// =====================================================================
+
+(function init() {
+  const params = new URLSearchParams(location.search);
+  const room = (params.get('room') || '').trim().toUpperCase();
+  if (room) {
+    joinCodeEl.value = room;
+    lobbyNoteEl.hidden = false;
+    lobbyNoteEl.textContent = `Вы открыли ссылку на комнату ${room}. Введите имя, чтобы подключиться.`;
+    lobbyNameEl.focus();
+  }
+})();
