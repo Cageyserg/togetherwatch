@@ -77,6 +77,8 @@ const uploadPanelEl = $('upload-panel');
 const waitingVideoEl = $('waiting-video');
 const playerPanelEl = $('player-panel');
 const videoEl = $('video');
+const playerWrapEl = $('player-wrap');
+const playerOverlayEl = $('player-overlay');
 const btnPlay = $('btn-play');
 const timeLabelEl = $('time-label');
 const seekBarEl = $('seek-bar');
@@ -208,6 +210,7 @@ function applySnapshotToPlayer(snap) {
   if (parseFloat(rateSelectEl.value) !== (snap.rate || 1)) {
     rateSelectEl.value = String(snap.rate || 1);
   }
+  updatePlayIcon();
 }
 
 /**
@@ -301,7 +304,9 @@ function renderControls() {
   btnPlay.disabled = !host;
   seekBarEl.disabled = !host;
   rateSelectEl.disabled = !host;
-  btnPlay.title = host ? 'Воспроизвести/пауза' : 'Управляет хост';
+  btnPlay.title = host ? 'Воспроизвести/пауза (Space)' : 'Управляет хост — только хост';
+  seekBarEl.title = host ? 'Перемотка (←/→ ±5 с, ↑/↓ ±10 с)' : 'Управляет хост — только хост';
+  rateSelectEl.title = host ? 'Скорость воспроизведения' : 'Управляет хост — только хост';
 }
 
 function renderHostLabel() {
@@ -322,9 +327,19 @@ function renderParticipants() {
   for (const p of S.participants) {
     const li = document.createElement('li');
 
+    // Аватарка-инициал: первая буква имени в градиентном круге (оттенок — от имени).
+    const pName = p.name || 'Без имени';
+    const avatar = document.createElement('span');
+    avatar.className = 'avatar';
+    let h = 0;
+    for (const ch of pName) h = (h * 31 + ch.codePointAt(0)) % 360;
+    avatar.style.background = `linear-gradient(135deg, hsl(${h} 75% 55%), hsl(${(h + 45) % 360} 75% 42%))`;
+    avatar.textContent = pName.charAt(0).toUpperCase();
+    li.appendChild(avatar);
+
     const name = document.createElement('span');
     name.className = 'p-name';
-    name.textContent = p.name || 'Без имени';
+    name.textContent = pName;
     li.appendChild(name);
 
     if (p.isHost || (S.host && p.id === S.host.id)) {
@@ -367,6 +382,7 @@ function setHasVideo(hasVideo, videoInfo) {
   uploadPanelEl.hidden = !(hasVideo === false && S.hostToken);
   waitingVideoEl.hidden = !(hasVideo === false && !S.hostToken);
   playerPanelEl.hidden = !hasVideo;
+  if (hasVideo) showOverlayTemporarily(); // контролы видны, пока не начали играть
 
   if (hasVideo && !S.videoSrcSet) {
     // Раздача видео через HTTP Range на /v/:roomId
@@ -639,6 +655,132 @@ rateSelectEl.addEventListener('change', () => {
 btnMute.addEventListener('click', () => {
   videoEl.muted = !videoEl.muted;
   btnMute.textContent = videoEl.muted ? '🔇' : '🔊';
+});
+
+// ---------------------- Overlay-плеер: автоскрытие, клавиатура, fullscreen ----------------------
+
+const OVERLAY_HIDE_MS = 2500;   // пауза без движения мыши, пока видео играет
+let overlayHideTimer = null;
+
+function isEditableTarget(el) {
+  if (!el) return false;
+  const tag = (el.tagName || '').toUpperCase();
+  return tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || el.isContentEditable === true;
+}
+
+function hideOverlayNow() {
+  if (overlayHideTimer) { clearTimeout(overlayHideTimer); overlayHideTimer = null; }
+  playerOverlayEl.classList.add('hidden');
+  playerWrapEl.classList.add('idle'); // cursor: none над видео
+}
+
+function scheduleOverlayHide() {
+  if (overlayHideTimer) clearTimeout(overlayHideTimer);
+  overlayHideTimer = setTimeout(() => {
+    overlayHideTimer = null;
+    // Скрываем, только если видео играет и фокус не внутри контролов.
+    if (!videoEl.paused && !playerWrapEl.matches(':focus-within')) {
+      playerOverlayEl.classList.add('hidden');
+      playerWrapEl.classList.add('idle');
+    }
+  }, OVERLAY_HIDE_MS);
+}
+
+function showOverlayTemporarily() {
+  if (overlayHideTimer) { clearTimeout(overlayHideTimer); overlayHideTimer = null; }
+  playerOverlayEl.classList.remove('hidden');
+  playerWrapEl.classList.remove('idle');
+  scheduleOverlayHide();
+}
+
+// Мышь: движение/наведение показывает overlay; на паузе уход курсора его не прячет.
+// На тач-устройствах (hover: none) не вешаем — там работает тап.
+if (window.matchMedia && window.matchMedia('(hover: hover)').matches) {
+  playerWrapEl.addEventListener('mousemove', showOverlayTemporarily);
+  playerWrapEl.addEventListener('mouseleave', () => {
+    if (videoEl.paused) showOverlayTemporarily();
+  });
+}
+
+// Тап по видео (не по контролам) — показать/скрыть overlay.
+playerWrapEl.addEventListener('touchstart', (e) => {
+  if (e.target && e.target.closest && e.target.closest('.player-overlay')) return;
+  const shown = !playerOverlayEl.classList.contains('hidden');
+  if (shown) hideOverlayNow(); else showOverlayTemporarily();
+}, { passive: true });
+
+// События плеера: иконка play/pause + поведение overlay.
+videoEl.addEventListener('play', () => { updatePlayIcon(); scheduleOverlayHide(); });
+videoEl.addEventListener('pause', () => { updatePlayIcon(); showOverlayTemporarily(); });
+videoEl.addEventListener('ended', () => { updatePlayIcon(); showOverlayTemporarily(); });
+
+function updatePlayIcon() {
+  const playing = S.snap ? S.snap.state === 'playing' : !videoEl.paused;
+  btnPlay.textContent = playing ? '❚❚' : '▶';
+  btnPlay.setAttribute('aria-label', playing ? 'Пауза' : 'Воспроизвести');
+}
+
+function toggleFullscreen() {
+  if (document.fullscreenElement) {
+    if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+  } else if (playerWrapEl.requestFullscreen) {
+    playerWrapEl.requestFullscreen().catch(() => {});
+  }
+}
+
+/** play/pause: те же hostPlay/hostPause, что и у кнопки (только хост). */
+function togglePlayByKey() {
+  const playing = S.snap ? S.snap.state === 'playing' : !videoEl.paused;
+  if (playing) hostPause(); else hostPlay();
+}
+
+/** Перемотка на deltaSec (положительная — вперёд), clamp в [0, длительность]. */
+function seekBy(deltaSec) {
+  if (!S.isHost || !S.durationSec) return;
+  const cur = videoEl.currentTime || 0;
+  const next = Math.max(0, Math.min(S.durationSec, cur + deltaSec));
+  hostSeek(Math.round(next * 1000));
+}
+
+// КЛАВИАТУРА ГЛОБАЛЬНО: Space — play/pause, ←/→ ±5 с, ↑/↓ ±10 с, F — fullscreen.
+// Не мешаем полям ввода и фокусу доступности: Space/Enter на сфокусированной
+// кнопке остаётся нативным кликом, стрелки на бегунке — нативной прокруткой.
+document.addEventListener('keydown', (e) => {
+  if (roomEl.hidden || !S.hasVideo) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return; // системные шорткаты не трогаем
+
+  const key = e.key;
+  const onSeekBar = e.target === seekBarEl;
+
+  if (key === ' ' || key === 'Spacebar') {
+    if (isEditableTarget(e.target)) return; // ввод в поле — не реагируем
+    // Space на сфокусированной кнопке — нативный клик, не play/pause.
+    if (e.target && (e.target.tagName === 'BUTTON' || (e.target.closest && e.target.closest('button')))) return;
+    e.preventDefault();
+    showOverlayTemporarily();
+    if (S.isHost) togglePlayByKey();
+    return;
+  }
+
+  if (key === 'ArrowLeft' || key === 'ArrowRight' || key === 'ArrowUp' || key === 'ArrowDown') {
+    if (onSeekBar) return; // на бегунке стрелки крутят позицию нативно
+    if (isEditableTarget(e.target)) return;
+    e.preventDefault();
+    showOverlayTemporarily();
+    if (!S.isHost) return;
+    if (key === 'ArrowRight') seekBy(5);
+    else if (key === 'ArrowLeft') seekBy(-5);
+    else if (key === 'ArrowUp') seekBy(10);
+    else seekBy(-10);
+    return;
+  }
+
+  if (key === 'f' || key === 'F' || key === 'ф' || key === 'Ф') {
+    if (isEditableTarget(e.target)) return;
+    e.preventDefault();
+    showOverlayTemporarily();
+    toggleFullscreen();
+  }
 });
 
 videoFileEl.addEventListener('change', () => {

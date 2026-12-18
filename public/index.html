@@ -7,6 +7,8 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+  <!-- Второй слой фона: медленные блобы (отключается на мобильных и reduced-motion) -->
+  <div class="bg-layer2" aria-hidden="true"></div>
   <div id="app">
 
     <!-- ======================= ЛОББИ ======================= -->
@@ -14,6 +16,12 @@
       <div class="lobby-inner">
         <h1>TogetherWatch</h1>
         <p class="subtitle">Совместный просмотр видео: все подключившиеся смотрят один и тот же момент синхронно.</p>
+
+        <ul class="features">
+          <li><span class="fi" aria-hidden="true">⚡</span> Синхронно у всех — play, пауза и перемотка совпадают у каждого</li>
+          <li><span class="fi" aria-hidden="true">🎟️</span> Код комнаты вместо регистрации — ссылка и за три секунды</li>
+          <li><span class="fi" aria-hidden="true">⌨️</span> Плеер с горячими клавишами: Space, стрелки, F</li>
+        </ul>
 
         <div class="card">
           <label for="lobby-name">Ваше имя</label>
@@ -50,6 +58,7 @@
 
           <!-- Панель загрузки видео: видна только создателю комнаты (есть hostToken) и пока видео нет -->
           <div id="upload-panel" class="card" hidden>
+            <div class="eq" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
             <h3>Загрузка видео</h3>
             <p class="muted">Видео в комнате ещё нет. Загрузить его может только создатель комнаты.</p>
             <input type="file" id="video-file" accept="video/*">
@@ -60,30 +69,39 @@
             <p id="upload-status" class="muted"></p>
           </div>
 
-          <!-- Ожидание видео (для зрителей, пока хост не загрузил) -->
-          <p id="waiting-video" class="card muted" hidden>Ожидаем, пока хост загрузит видео…</p>
+          <!-- Ожидание видео (для зрителей, пока хост не загрузил): пустое состояние с анимацией -->
+          <div id="waiting-video" class="card empty-state" hidden>
+            <div class="rings" aria-hidden="true"><span></span><span></span><span></span><b>▶</b></div>
+            <p class="empty-title">Ждём видео</p>
+            <p class="muted">Хост ещё не загрузил видео. Как только он это сделает, плеер откроется у всех одновременно.</p>
+          </div>
 
-          <!-- Плеер -->
+          <!-- Плеер: контролы встроены в видео как overlay-панель (скрывается при воспроизведении) -->
           <div id="player-panel" hidden>
-            <video id="video" playsinline preload="auto"></video>
-
-            <div id="controls" class="card controls">
-              <button id="btn-play" class="ctrl primary" title="Воспроизвести">▶</button>
-              <span id="time-label" class="time">0:00 / 0:00</span>
-              <input id="seek-bar" type="range" min="0" max="1000" value="0" step="1" title="Перемотка">
-              <select id="rate-select" title="Скорость воспроизведения">
-                <option value="0.5">0.5×</option>
-                <option value="0.75">0.75×</option>
-                <option value="1" selected>1×</option>
-                <option value="1.25">1.25×</option>
-                <option value="1.5">1.5×</option>
-                <option value="2">2×</option>
-              </select>
-              <button id="btn-mute" class="ctrl ghost" title="Звук (локально)">🔊</button>
+            <div class="player-wrap" id="player-wrap">
+              <video id="video" playsinline preload="auto"></video>
+              <div class="player-overlay" id="player-overlay">
+                <input id="seek-bar" type="range" min="0" max="1000" value="0" step="1"
+                       title="Перемотка (←/→ ±5 с, ↑/↓ ±10 с)" aria-label="Позиция воспроизведения">
+                <div class="overlay-row">
+                  <button id="btn-play" class="icon-btn" title="Воспроизвести/пауза (Space)" aria-label="Воспроизвести">▶</button>
+                  <span id="time-label" class="time">0:00 / 0:00</span>
+                  <select id="rate-select" title="Скорость воспроизведения" aria-label="Скорость воспроизведения">
+                    <option value="0.5">0.5×</option>
+                    <option value="0.75">0.75×</option>
+                    <option value="1" selected>1×</option>
+                    <option value="1.25">1.25×</option>
+                    <option value="1.5">1.5×</option>
+                    <option value="2">2×</option>
+                  </select>
+                  <button id="btn-mute" class="icon-btn ghost" title="Звук (локально, не влияет на синхронизацию)" aria-label="Выключить звук">🔊</button>
+                </div>
+              </div>
             </div>
 
             <!-- Подпись о хосте: у зрителей контролы отключены -->
             <p id="host-label" class="muted"></p>
+            <p class="hotkeys-hint muted">Space — пуск/пауза · ←/→ ±5 c · ↑/↓ ±10 c · F — во весь экран</p>
           </div>
         </main>
 
