@@ -16,14 +16,15 @@
  *        только при совпадении токена. Зрители поле не передают.
  *     -> 'control:play' {positionMs, rate} | 'control:pause' {positionMs}
  *     -> 'control:seek' {positionMs} | 'control:rate' {rate}
- *     -> 'control:transfer' {participantId} | 'sync:request'
+ *     -> 'control:transfer' {participantId} | 'control:admin' {participantId, grant}
+ *     -> 'sync:request'
  *     <- 'room:joined' {participantId, isHost, ...}
  *     <- 'room:state'  снапшот {state, positionMs, rate, serverTs, host, participants, ...}
  *     <- 'room:event'  {type:'join'|'leave'|'video:ready'|'control-transfer', ...}
  *     <- 'control:denied'
  *
- * Хост-модель: контролы play/pause/seek/rate активны ТОЛЬКО у хоста
- * (isHost === true). Зрители ничего не отправляют.
+ * Модель прав: контролы play/pause/seek/rate — у хоста ИЛИ назначенных
+ * им админов (S.admins из снапшота). Загрузка видео — только хост.
  *
  * СИНХРОНИЗАЦИЯ (авторитет — сервер, его часы в serverTs):
  *   pos = positionMs + (state==='playing' ? (Date.now() - serverTs) * rate : 0)
@@ -43,6 +44,7 @@ const S = {
   name: '',
   participantId: null,
   isHost: false,
+  admins: [], // participantId с правами управления (выдаёт хост через control:admin)
   host: null,             // {id, name} — текущий хост комнаты
   participants: [],       // [{id, name, isHost}]
   hasVideo: false,
@@ -214,11 +216,11 @@ function applySnapshotToPlayer(snap) {
 }
 
 /**
- * Действие хоста: отправить на сервер + применить локально сразу (optimistic).
+ * Действие с правами (хост/админ): отправить на сервер + применить локально сразу (optimistic).
  * Эхо 'room:state' от сервера всё равно применится и уточнит позицию.
  */
 function hostAction(event, payload, optimisticSnap) {
-  if (!S.isHost || !S.socket) return;
+  if (!canControl() || !S.socket) return;
   S.socket.emit(event, payload);
   applySnapshotToPlayer(optimisticSnap);
 }
@@ -264,6 +266,9 @@ function onSnapshot(snap) {
   if (Array.isArray(snap.participants)) {
     S.participants = snap.participants;
   }
+  if (Array.isArray(snap.admins)) {
+    S.admins = snap.admins;
+  }
   if (typeof snap.hasVideo === 'boolean') {
     S.hasVideoSeen = true;
     setHasVideo(snap.hasVideo, snap.video || null);
@@ -292,27 +297,34 @@ function stopWatchdog() {
 }
 
 // =====================================================================
-//  ХОСТ-ЛОГИКА (рендер контролов и списка участников)
+//  МОДЕЛЬ ПРАВ (рендер контролов и списка участников)
 // =====================================================================
 
+/** Права на управление воспроизведением: хост или назначенный админ. */
+function canControl() {
+  return !!(S.isHost || (S.participantId && S.admins.includes(S.participantId)));
+}
+
 /**
- * Контролы плеера активны ТОЛЬКО если isHost === true.
- * У зрителей контролы disabled + подпись 'Управляет: <имя хоста>'.
+ * Контролы плеера активны у хоста и у назначенных им админов (canControl()).
+ * У остальных контролы disabled + подпись 'Управление только у хоста/админов'.
  */
 function renderControls() {
-  const host = S.isHost;
-  btnPlay.disabled = !host;
-  seekBarEl.disabled = !host;
-  rateSelectEl.disabled = !host;
-  btnPlay.title = host ? 'Воспроизвести/пауза (Space)' : 'Управляет хост — только хост';
-  seekBarEl.title = host ? 'Перемотка (←/→ ±5 с, ↑/↓ ±10 с)' : 'Управляет хост — только хост';
-  rateSelectEl.title = host ? 'Скорость воспроизведения' : 'Управляет хост — только хост';
+  const can = canControl();
+  btnPlay.disabled = !can;
+  seekBarEl.disabled = !can;
+  rateSelectEl.disabled = !can;
+  btnPlay.title = can ? 'Воспроизвести/пауза (Space)' : 'Управление только у хоста/админов';
+  seekBarEl.title = can ? 'Перемотка (←/→ ±5 с, ↑/↓ ±10 с)' : 'Управление только у хоста/админов';
+  rateSelectEl.title = can ? 'Скорость воспроизведения' : 'Управление только у хоста/админов';
 }
 
 function renderHostLabel() {
   if (!S.hasVideo) { hostLabelEl.textContent = ''; return; }
   if (S.isHost) {
     hostLabelEl.textContent = 'Вы управляете воспроизведением (вы — хост).';
+  } else if (canControl()) {
+    hostLabelEl.textContent = 'Вы управляете воспроизведением (вы — админ).';
   } else if (S.host && S.host.name) {
     hostLabelEl.textContent = `Управляет: ${S.host.name}`;
   } else {
@@ -347,6 +359,11 @@ function renderParticipants() {
       badge.className = 'badge host';
       badge.textContent = 'хост';
       li.appendChild(badge);
+    } else if (S.admins.includes(p.id)) {
+      const badge = document.createElement('span');
+      badge.className = 'badge admin';
+      badge.textContent = 'админ';
+      li.appendChild(badge);
     }
     if (p.id === S.participantId) {
       const you = document.createElement('span');
@@ -355,8 +372,18 @@ function renderParticipants() {
       li.appendChild(you);
     }
 
-    // Кнопка 'Передать управление' видна только текущему хосту — возле других участников.
+    // Управление правами вид только текущему хосту — возле других участников.
     if (S.isHost && p.id !== S.participantId) {
+      // Выдача/снятие прав админа: control:admin {participantId, grant} — принимает только хост.
+      const isAdmin = S.admins.includes(p.id);
+      const adminBtn = document.createElement('button');
+      adminBtn.className = 'admin-btn';
+      adminBtn.textContent = isAdmin ? 'Снять админа' : 'Сделать админом';
+      adminBtn.addEventListener('click', () => {
+        S.socket.emit('control:admin', { participantId: p.id, grant: !isAdmin });
+      });
+      li.appendChild(adminBtn);
+
       const btn = document.createElement('button');
       btn.className = 'transfer-btn';
       btn.textContent = 'Передать управление';
@@ -472,8 +499,9 @@ function connectSocket(roomId, name) {
     S.isHost = !!data.isHost;
     if (data.host) S.host = data.host;
     if (Array.isArray(data.participants)) S.participants = data.participants;
-    // Начальный снапшот из room:joined применяем сразу — контролы хоста
-    // активируются по isHost, плеер встаёт на позицию сервера.
+    if (Array.isArray(data.admins)) S.admins = data.admins;
+    // Начальный снапшот из room:joined применяем сразу — контролы
+    // активируются по isHost/админам, плеер встаёт на позицию сервера.
     if (typeof data.state === 'string') applySnapshotToPlayer(data);
 
     showRoomScreen();
@@ -495,10 +523,14 @@ function connectSocket(roomId, name) {
           renderParticipants();
         }
         break;
-      case 'leave':
-        S.participants = S.participants.filter(p => p.id !== (ev.participantId || (ev.participant && ev.participant.id)));
+      case 'leave': {
+        // Ушедший исчезает из списка и из админов (сервер тоже чистит admins).
+        const goneId = ev.participantId || (ev.participant && ev.participant.id);
+        S.participants = S.participants.filter(p => p.id !== goneId);
+        S.admins = S.admins.filter(id => id !== goneId);
         renderParticipants();
         break;
+      }
       case 'video:ready':
         // Видео загрузили все — начинаем синхронно: применяем свежий снапшот.
         setHasVideo(true, ev.video || null);
@@ -538,7 +570,8 @@ function connectSocket(roomId, name) {
   });
 
   socket.on('control:denied', () => {
-    showRoomError('Управлять воспроизведением может только хост.');
+    // Мягкий баннер: UI не ломается, контролы просто не сработали.
+    showRoomError('Управлять воспроизведением может только хост или админ.');
   });
 }
 
@@ -551,6 +584,7 @@ async function fetchRoomState() {
     if (typeof data.hasVideo === 'boolean' && !S.hasVideoSeen) setHasVideo(data.hasVideo, data.video || null);
     if (data.host) S.host = data.host;
     if (Array.isArray(data.participants)) S.participants = data.participants;
+    if (Array.isArray(data.admins)) S.admins = data.admins;
     renderHostLabel();
     renderParticipants();
   } catch { /* сокет-снапшот приоритетнее */ }
@@ -627,27 +661,27 @@ joinCodeEl.addEventListener('input', () => {
 $('btn-copy').addEventListener('click', copyLink);
 $('btn-copy-side').addEventListener('click', copyLink);
 
-// Контролы плеера: работают только для хоста (проверка и в renderControls, и здесь)
+// Контролы плеера: работают у хоста и админов (проверка и в renderControls, и здесь)
 btnPlay.addEventListener('click', () => {
-  if (!S.isHost) return;
+  if (!canControl()) return;
   const playing = S.snap ? S.snap.state === 'playing' : !videoEl.paused;
   if (playing) hostPause(); else hostPlay();
 });
 
 seekBarEl.addEventListener('input', () => {
-  // Локальный предпросмотр позиции при перетаскивании (хост)
-  if (!S.isHost) return;
+  // Локальный предпросмотр позиции при перетаскивании (хост/админ)
+  if (!canControl()) return;
   const posSec = (parseFloat(seekBarEl.value) / 1000) * (S.durationSec || 0);
   timeLabelEl.textContent = `${fmtTime(posSec)} / ${fmtTime(S.durationSec)}`;
 });
 seekBarEl.addEventListener('change', () => {
-  // Отправляем seek только когда хост отпустил бегунок
-  if (!S.isHost || !S.durationSec) return;
+  // Отправляем seek только когда хост/админ отпустил бегунок
+  if (!canControl() || !S.durationSec) return;
   hostSeek(Math.round((parseFloat(seekBarEl.value) / 1000) * S.durationSec * 1000));
 });
 
 rateSelectEl.addEventListener('change', () => {
-  if (!S.isHost) return;
+  if (!canControl()) return;
   hostRate(parseFloat(rateSelectEl.value) || 1);
 });
 
@@ -728,15 +762,15 @@ function toggleFullscreen() {
   }
 }
 
-/** play/pause: те же hostPlay/hostPause, что и у кнопки (только хост). */
+/** play/pause: те же hostPlay/hostPause, что и у кнопки (хост/админ). */
 function togglePlayByKey() {
   const playing = S.snap ? S.snap.state === 'playing' : !videoEl.paused;
   if (playing) hostPause(); else hostPlay();
 }
 
-/** Перемотка на deltaSec (положительная — вперёд), clamp в [0, длительность]. */
+/** Перемотка на deltaSec (положительная — вперёд), clamp в [0, длительность] (хост/админ). */
 function seekBy(deltaSec) {
-  if (!S.isHost || !S.durationSec) return;
+  if (!canControl() || !S.durationSec) return;
   const cur = videoEl.currentTime || 0;
   const next = Math.max(0, Math.min(S.durationSec, cur + deltaSec));
   hostSeek(Math.round(next * 1000));
@@ -758,7 +792,7 @@ document.addEventListener('keydown', (e) => {
     if (e.target && (e.target.tagName === 'BUTTON' || (e.target.closest && e.target.closest('button')))) return;
     e.preventDefault();
     showOverlayTemporarily();
-    if (S.isHost) togglePlayByKey();
+    if (canControl()) togglePlayByKey();
     return;
   }
 
@@ -767,7 +801,7 @@ document.addEventListener('keydown', (e) => {
     if (isEditableTarget(e.target)) return;
     e.preventDefault();
     showOverlayTemporarily();
-    if (!S.isHost) return;
+    if (!canControl()) return;
     if (key === 'ArrowRight') seekBy(5);
     else if (key === 'ArrowLeft') seekBy(-5);
     else if (key === 'ArrowUp') seekBy(10);
