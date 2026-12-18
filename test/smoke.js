@@ -159,6 +159,21 @@ async function main() {
     });
 
     /* ---------------- Socket protocol ---------------- */
+    // Комната без видео: снапшоты содержат hasVideo:false / video:null.
+    await step('empty room: room:joined/room:state carry hasVideo:false, video:null', async () => {
+      const created = await (await fetch(`${BASE}/api/rooms`, { method: 'POST' })).json();
+      const s = await connect();
+      const joinedP = once(s, 'room:joined');
+      s.emit('room:join', { roomId: created.roomId, name: 'Гость' });
+      const joined = await joinedP;
+      assert.strictEqual(joined.hasVideo, false);
+      assert.strictEqual(joined.video, null);
+      const st = await roomState(s);
+      assert.strictEqual(st.hasVideo, false);
+      assert.strictEqual(st.video, null);
+      s.disconnect();
+    });
+
     // Host uploads via HTTP first (host is pending 'uploader'), then joins
     // via socket with hostToken and gets promoted to host.
     const host = await connect();
@@ -172,6 +187,11 @@ async function main() {
       assert.strictEqual(hostJoined.isHost, true, 'uploader promoted to host');
       assert.strictEqual(hostJoined.state, 'idle');
       assert.ok(typeof hostJoined.serverTs === 'number');
+      // Снапшот содержит hasVideo/video (панель загрузки/плеер на клиенте).
+      assert.strictEqual(hostJoined.hasVideo, true);
+      assert.strictEqual(hostJoined.video.name, 'clip.mp4');
+      assert.strictEqual(hostJoined.video.size, videoBuf.length);
+      assert.strictEqual(hostJoined.video.mime, 'video/mp4');
     });
 
     const watcher = await connect();

@@ -47,6 +47,8 @@ const S = {
   participants: [],       // [{id, name, isHost}]
   hasVideo: false,
   videoInfo: null,        // {name, size, mime}
+  hasVideoSeen: false,    // hasVideo получен из сокет-снапшота (иначе — HTTP-фallback)
+  hasVideoFetchTried: false, // фallback-загрузка уже выполнена (один раз)
   snap: null,             // последний снапшот {state, positionMs, rate, serverTs}
   socket: null,
   watchdogTimer: null,
@@ -238,7 +240,12 @@ function onSnapshot(snap) {
     S.participants = snap.participants;
   }
   if (typeof snap.hasVideo === 'boolean') {
+    S.hasVideoSeen = true;
     setHasVideo(snap.hasVideo, snap.video || null);
+  } else if (!S.hasVideoFetchTried) {
+    // Снапшот без hasVideo (старый сервер): один раз догружаем состояние по HTTP.
+    S.hasVideoFetchTried = true;
+    fetchRoomState();
   }
   renderHostLabel();
   renderControls();
@@ -481,7 +488,7 @@ async function fetchRoomState() {
     const res = await fetch(`/api/rooms/${encodeURIComponent(S.roomId)}`);
     if (!res.ok) return;
     const data = await res.json();
-    if (typeof data.hasVideo === 'boolean' && !S.snap) setHasVideo(data.hasVideo, data.video || null);
+    if (typeof data.hasVideo === 'boolean' && !S.hasVideoSeen) setHasVideo(data.hasVideo, data.video || null);
     if (data.host) S.host = data.host;
     if (Array.isArray(data.participants)) S.participants = data.participants;
     renderHostLabel();

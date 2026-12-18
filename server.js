@@ -106,6 +106,8 @@ function roomSnapshot(room) {
     positionMs: currentPositionMs(room),
     rate: room.rate,
     serverTs: Date.now(),
+    hasVideo: !!room.video,
+    video: room.video ? { name: room.video.name, size: room.video.size, mime: room.video.mime } : null,
     host: room.host ? { id: room.host.id, name: room.host.name } : null,
     participants: [...room.participants.values()].map((p) => ({
       id: p.id,
@@ -400,15 +402,18 @@ io.on('connection', (socket) => {
     }
 
     const isHost = !!(room.host && room.host.id === socket.id);
+    const snap = roomSnapshot(room);
     socket.emit('room:joined', {
-      state: room.state,
-      positionMs: currentPositionMs(room),
-      rate: room.rate,
-      serverTs: Date.now(),
+      state: snap.state,
+      positionMs: snap.positionMs,
+      rate: snap.rate,
+      serverTs: snap.serverTs,
+      hasVideo: snap.hasVideo,
+      video: snap.video,
       participantId: socket.id,
       isHost,
-      host: room.host ? { id: room.host.id, name: room.host.name } : null,
-      participants: roomSnapshot(room).participants,
+      host: snap.host,
+      participants: snap.participants,
     });
     if (typeof ack === 'function') ack({ ok: true, participantId: socket.id });
 
