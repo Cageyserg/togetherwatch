@@ -35,6 +35,12 @@
 
 const SYNC_TOLERANCE_MS = 400;      // порог коррации позиции, мс
 const WATCHDOG_INTERVAL_MS = 5000;  // период запроса синхронизации
+// Полноэкранный режим: поддерживается ли браузером на уровне документа.
+// iOS Safari: document.fullscreen недоступен — там fallback на video.webkitEnterFullscreen.
+const FS_SUPPORTED = !!(document.documentElement.requestFullscreen ||
+  document.documentElement.webkitRequestFullscreen ||
+  document.documentElement.mozRequestFullScreen ||
+  document.documentElement.msRequestFullscreen);
 
 // ---------------------- Состояние ----------------------
 
@@ -57,6 +63,7 @@ const S = {
   watchdogTimer: null,
   durationSec: 0,         // реальная длительность видео из метаданных
   videoSrcSet: false,
+  seeking: false,         // идёт перетаскивание бегунка: снапшоты не двигают плеер
 };
 
 // ---------------------- DOM ----------------------
@@ -89,6 +96,10 @@ const btnMute = $('btn-mute');
 const hostLabelEl = $('host-label');
 const videoFileEl = $('video-file');
 const btnUpload = $('btn-upload');
+const fileBtnTextEl = $('file-btn-text');
+const fileChipEl = $('file-chip');
+const btnFullscreenEl = $('btn-fullscreen');
+const btnLeaveRoomEl = $('btn-leave-room');
 const uploadProgressEl = $('upload-progress');
 const uploadStatusEl = $('upload-status');
 const participantListEl = $('participant-list');
@@ -96,6 +107,24 @@ const participantsCountEl = $('participants-count');
 const roomErrorEl = $('room-error');
 
 // ---------------------- Утилиты ----------------------
+
+/** Человекочитаемый размер файла: «12.3 МБ», «820 КБ». */
+function fmtSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(1)} ГБ`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} МБ`;
+  if (n >= 1024) return `${Math.round(n / 1024)} КБ`;
+  return `${n} Б`;
+}
+
+/** Сброс кастомного файлового пикера: input очищен, чип скрыт, кнопка «Выбрать видео…» disabled. */
+function resetFilePicker() {
+  videoFileEl.value = '';
+  fileChipEl.hidden = true;
+  fileChipEl.textContent = '';
+  fileBtnTextEl.textContent = 'Выбрать видео…';
+  btnUpload.disabled = true;
+}
 
 function showLobbyError(msg) {
   lobbyErrorEl.textContent = msg;
@@ -197,7 +226,9 @@ function applySnapshotToPlayer(snap) {
   const curMs = videoEl.currentTime * 1000;
   const atEnd = S.durationSec > 0 && posMs >= S.durationSec * 1000 - 60;
 
-  if (Math.abs(curMs - posMs) > SYNC_TOLERANCE_MS) {
+  // Во время перетаскивания бегунка снапшоты не двигают плеер — иначе
+  // watchdog/эхо «дёргает» картинку против воли пользователя.
+  if (!S.seeking && Math.abs(curMs - posMs) > SYNC_TOLERANCE_MS) {
     videoEl.currentTime = posMs / 1000;
   }
   if (snap.state === 'playing') {
@@ -208,21 +239,40 @@ function applySnapshotToPlayer(snap) {
   } else if (!videoEl.paused) {
     videoEl.pause();
   }
-  videoEl.playbackRate = snap.rate || 1;
-  if (parseFloat(rateSelectEl.value) !== (snap.rate || 1)) {
-    rateSelectEl.value = String(snap.rate || 1);
+  // rate применяем только при изменении — повторная установка не дёргает плеер.
+  const rate = snap.rate || 1;
+  if (videoEl.playbackRate !== rate) videoEl.playbackRate = rate;
+  if (parseFloat(rateSelectEl.value) !== rate) {
+    rateSelectEl.value = String(rate);
   }
   updatePlayIcon();
 }
 
 /**
- * Действие с правами (хост/админ): отправить на сервер + применить локально сразу (optimistic).
- * Эхо 'room:state' от сервера всё равно применится и уточнит позицию.
+ * Действие с правами (хост/админ): применить локально сразу (optimistic)
+ * + отправить на сервер с троттлингом. Быстрые повторные действия того же
+ * типа не спаммят сокет: последнее значение уходит через CONTROL_THROTTLE_MS
+ * (trailing), оптимистичный UI при этом мгновенный. Серверный 'room:state' —
+ * источник истины и уточняет позицию.
  */
+const CONTROL_THROTTLE_MS = 180;
+const controlTimers = new Map();
+
 function hostAction(event, payload, optimisticSnap) {
   if (!canControl() || !S.socket) return;
-  S.socket.emit(event, payload);
   applySnapshotToPlayer(optimisticSnap);
+  const sock = S.socket;
+  if (controlTimers.has(event)) clearTimeout(controlTimers.get(event));
+  controlTimers.set(event, setTimeout(() => {
+    controlTimers.delete(event);
+    if (S.socket === sock) sock.emit(event, payload);
+  }, CONTROL_THROTTLE_MS));
+}
+
+/** Сбросить отложенные control-события (выход из комнаты / not-found). */
+function flushControlTimers() {
+  controlTimers.forEach((t) => clearTimeout(t));
+  controlTimers.clear();
 }
 
 function hostPlay() {
@@ -444,6 +494,7 @@ function uploadVideo(file) {
     btnUpload.disabled = false;
     if (xhr.status >= 200 && xhr.status < 300) {
       uploadStatusEl.textContent = 'Видео загружено!';
+      resetFilePicker();
       // Сервер разошлёт 'video:ready' всем; применём снапшот локально на всякий случай.
       S.socket && S.socket.emit('sync:request');
     } else {
@@ -551,19 +602,23 @@ function connectSocket(roomId, name) {
     }
   });
 
-  // Ошибка входа в комнату (например, ссылка устарела): возвращаемся в лобби
-  // и показываем причину — и при автоподключении, и при ручном входе.
+  // Ошибка входа в комнату (например, комната удалена — t12): возвращаемся
+  // в лобби и показываем причину — и при автоподключении, и при ручном входе.
   socket.on('error:room', (err) => {
     const raw = (err && err.error) || '';
-    const msg = raw === 'Room not found'
-      ? 'Комната не найдена. Возможно, ссылка устарела.'
+    const notFound = raw === 'Room not found' || raw === 'not-found';
+    const msg = notFound
+      ? 'Комната не найдена или уже закрыта.'
       : (raw || 'Не удалось подключиться к комнате.');
     stopWatchdog();
+    flushControlTimers();
     if (S.socket) { S.socket.disconnect(); S.socket = null; }
     S.autoConnecting = false;
     connStatusEl.textContent = '';
     connStatusEl.className = 'muted';
     if (S.roomId) joinCodeEl.value = S.roomId;
+    // Убираем ?room= из URL, чтобы refresh не пытался войти заново.
+    history.replaceState(null, '', location.pathname);
     roomEl.hidden = true;
     lobbyEl.hidden = false;
     showLobbyError(msg);
@@ -572,6 +627,8 @@ function connectSocket(roomId, name) {
   socket.on('control:denied', () => {
     // Мягкий баннер: UI не ломается, контролы просто не сработали.
     showRoomError('Управлять воспроизведением может только хост или админ.');
+    // Откат оптимистичного состояния: пересинхронизируемся с сервером.
+    if (S.socket) S.socket.emit('sync:request');
   });
 }
 
@@ -579,7 +636,11 @@ function connectSocket(roomId, name) {
 async function fetchRoomState() {
   try {
     const res = await fetch(`/api/rooms/${encodeURIComponent(S.roomId)}`);
-    if (!res.ok) return;
+    if (!res.ok) {
+      // t12: сервер отдаёт 404 для исчезнувших комнат — мягко уходим в лобби.
+      if (res.status === 404) handleRoomNotFound();
+      return;
+    }
     const data = await res.json();
     if (typeof data.hasVideo === 'boolean' && !S.hasVideoSeen) setHasVideo(data.hasVideo, data.video || null);
     if (data.host) S.host = data.host;
@@ -588,6 +649,20 @@ async function fetchRoomState() {
     renderHostLabel();
     renderParticipants();
   } catch { /* сокет-снапшот приоритетнее */ }
+}
+
+/** Комната исчезла (t12: автоудаление пустых комнат): мягко возвращаемся в лобби. */
+function handleRoomNotFound() {
+  stopWatchdog();
+  flushControlTimers();
+  if (S.socket) { S.socket.disconnect(); S.socket = null; }
+  S.autoConnecting = false;
+  connStatusEl.textContent = '';
+  connStatusEl.className = 'muted';
+  history.replaceState(null, '', location.pathname);
+  roomEl.hidden = true;
+  lobbyEl.hidden = false;
+  showLobbyError('Комната не найдена или уже закрыта.');
 }
 
 // =====================================================================
@@ -640,6 +715,42 @@ function joinRoom() {
   connectSocket(code, name);
 }
 
+/** Выход из комнаты: disconnect (сервер чистит участника), сброс состояния, возврат в лобби. */
+function leaveRoom() {
+  stopWatchdog();
+  flushControlTimers();
+  if (S.socket) { S.socket.disconnect(); S.socket = null; }
+  // Ключи комнаты удаляем; имя последнего входа (tw_lastName) оставляем.
+  if (S.roomId) {
+    sessionStorage.removeItem(`tw_hostToken_${S.roomId}`);
+    sessionStorage.removeItem(`tw_name_${S.roomId}`);
+  }
+  history.replaceState(null, '', location.pathname);
+  // Плеер: стоп и освобождение источника.
+  videoEl.pause();
+  videoEl.removeAttribute('src');
+  videoEl.load();
+  playerOverlayEl.classList.remove('hidden');
+  playerWrapEl.classList.remove('idle');
+  // Сброс состояния комнаты.
+  S.roomId = null; S.participantId = null; S.isHost = false; S.hostToken = null;
+  S.host = null; S.participants = []; S.admins = [];
+  S.hasVideo = false; S.videoInfo = null; S.hasVideoSeen = false; S.hasVideoFetchTried = false;
+  S.snap = null; S.durationSec = 0; S.videoSrcSet = false; S.seeking = false;
+  S.autoConnecting = false;
+  // UI: лобби вместо комнаты, ошибки/статус/загрузка сброшены.
+  roomErrorEl.hidden = true; roomErrorEl.textContent = '';
+  showLobbyError('');
+  connStatusEl.textContent = '';
+  connStatusEl.className = 'muted';
+  uploadStatusEl.textContent = '';
+  uploadProgressEl.hidden = true;
+  resetFilePicker();
+  roomEl.hidden = true;
+  lobbyEl.hidden = false;
+  lobbyNameEl.focus();
+}
+
 // =====================================================================
 //  ОБРАБОТЧИКИ СОБЫТИЙ UI
 // =====================================================================
@@ -660,6 +771,7 @@ joinCodeEl.addEventListener('input', () => {
 
 $('btn-copy').addEventListener('click', copyLink);
 $('btn-copy-side').addEventListener('click', copyLink);
+btnLeaveRoomEl.addEventListener('click', leaveRoom);
 
 // Контролы плеера: работают у хоста и админов (проверка и в renderControls, и здесь)
 btnPlay.addEventListener('click', () => {
@@ -668,14 +780,17 @@ btnPlay.addEventListener('click', () => {
   if (playing) hostPause(); else hostPlay();
 });
 
+seekBarEl.addEventListener('pointerdown', () => { S.seeking = true; });
 seekBarEl.addEventListener('input', () => {
   // Локальный предпросмотр позиции при перетаскивании (хост/админ)
+  S.seeking = true; // пока бегунок «занят», снапшоты не двигают плеер
   if (!canControl()) return;
   const posSec = (parseFloat(seekBarEl.value) / 1000) * (S.durationSec || 0);
   timeLabelEl.textContent = `${fmtTime(posSec)} / ${fmtTime(S.durationSec)}`;
 });
 seekBarEl.addEventListener('change', () => {
   // Отправляем seek только когда хост/админ отпустил бегунок
+  S.seeking = false;
   if (!canControl() || !S.durationSec) return;
   hostSeek(Math.round((parseFloat(seekBarEl.value) / 1000) * S.durationSec * 1000));
 });
@@ -700,6 +815,20 @@ function isEditableTarget(el) {
   if (!el) return false;
   const tag = (el.tagName || '').toUpperCase();
   return tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || el.isContentEditable === true;
+}
+
+/** Только текстовый ввод. Кнопки и селекты НЕ блокируют F: после клика по
+ *  play фокус на кнопке — F всё равно должен переключать fullscreen. */
+function isTextEntryTarget(el) {
+  if (!el) return false;
+  if (el.isContentEditable === true) return true;
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA') return true;
+  if (tag === 'INPUT') {
+    const type = (el.getAttribute('type') || el.type || 'text').toLowerCase();
+    return !['checkbox', 'radio', 'button', 'submit', 'range', 'file', 'color'].includes(type);
+  }
+  return false;
 }
 
 function hideOverlayNow() {
@@ -754,13 +883,47 @@ function updatePlayIcon() {
   btnPlay.setAttribute('aria-label', playing ? 'Пауза' : 'Воспроизвести');
 }
 
+/** Aktiv fullscreen element (с вендорными префиксами; iOS document-level нет). */
+function fsElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement ||
+    document.mozFullScreenElement || document.msFullscreenElement || null;
+}
+
 function toggleFullscreen() {
-  if (document.fullscreenElement) {
-    if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
-  } else if (playerWrapEl.requestFullscreen) {
-    playerWrapEl.requestFullscreen().catch(() => {});
+  if (!FS_SUPPORTED) return;
+  if (fsElement()) {
+    const exit = document.exitFullscreen || document.webkitExitFullscreen ||
+      document.mozCancelFullScreen || document.msExitFullscreen;
+    if (exit) {
+      const p = exit.call(document);
+      if (p && p.catch) p.catch(() => {});
+    }
+    return;
+  }
+  const req = playerWrapEl.requestFullscreen || playerWrapEl.webkitRequestFullscreen ||
+    playerWrapEl.mozRequestFullScreen || playerWrapEl.msRequestFullscreen;
+  if (req) {
+    const p = req.call(playerWrapEl);
+    if (p && p.catch) p.catch(() => {});
+  } else if (videoEl.webkitEnterFullscreen) {
+    // iOS Safari: fullscreen только у самого <video> (webkit-playsinline в
+    // index.html позволяет инлайн-видео; системный fullscreen — нативный).
+    videoEl.webkitEnterFullscreen();
   }
 }
+
+function syncFullscreenIcon() {
+  const fs = !!fsElement();
+  playerWrapEl.classList.toggle('is-fullscreen', fs);
+  if (btnFullscreenEl) {
+    const t = fs ? 'Выйти из полноэкранного режима (F)' : 'Полноэкранный режим (F)';
+    btnFullscreenEl.title = t;
+    btnFullscreenEl.setAttribute('aria-label', t);
+  }
+}
+['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange', 'MSFullscreenChange']
+  .forEach((evName) => document.addEventListener(evName, syncFullscreenIcon));
+if (btnFullscreenEl) btnFullscreenEl.addEventListener('click', toggleFullscreen);
 
 /** play/pause: те же hostPlay/hostPause, что и у кнопки (хост/админ). */
 function togglePlayByKey() {
@@ -810,7 +973,8 @@ document.addEventListener('keydown', (e) => {
   }
 
   if (key === 'f' || key === 'F' || key === 'ф' || key === 'Ф') {
-    if (isEditableTarget(e.target)) return;
+    // F блокируем только в текстовых полях; фокус на кнопках НЕ мешает.
+    if (isTextEntryTarget(e.target)) return;
     e.preventDefault();
     showOverlayTemporarily();
     toggleFullscreen();
@@ -818,7 +982,13 @@ document.addEventListener('keydown', (e) => {
 });
 
 videoFileEl.addEventListener('change', () => {
-  btnUpload.disabled = !videoFileEl.files.length;
+  // Кастомная кнопка: показываем имя и размер выбранного файла чипом под кнопкой.
+  const file = videoFileEl.files && videoFileEl.files[0];
+  if (!file) { resetFilePicker(); return; }
+  fileBtnTextEl.textContent = 'Другое видео…';
+  fileChipEl.textContent = `🎬 ${file.name} · ${fmtSize(file.size)}`;
+  fileChipEl.hidden = false;
+  btnUpload.disabled = false;
 });
 btnUpload.addEventListener('click', () => {
   const file = videoFileEl.files && videoFileEl.files[0];
@@ -839,8 +1009,8 @@ videoEl.addEventListener('durationchange', () => { S.durationSec = videoEl.durat
 
 function updateTimeLabel() {
   timeLabelEl.textContent = `${fmtTime(videoEl.currentTime)} / ${fmtTime(S.durationSec)}`;
-  // Двигаем бегунок, пока хост не перетаскивает его вручную
-  if (S.durationSec > 0 && document.activeElement !== seekBarEl) {
+  // Двигаем бегунок, пока пользователь не перетаскивает его вручную
+  if (S.durationSec > 0 && !S.seeking && document.activeElement !== seekBarEl) {
     seekBarEl.value = String(Math.round((videoEl.currentTime / S.durationSec) * 1000));
   }
 }
@@ -873,6 +1043,11 @@ videoEl.addEventListener('error', () => {
     connStatusEl.className = 'connecting';
     lobbyEl.hidden = true;
     roomEl.hidden = false;
+    // Комната могла исчезнуть (t12) и сервер не ответит — не висим на пустом
+    // экране: через 8 с без room:joined мягко возвращаемся в лобби.
+    setTimeout(() => {
+      if (S.autoConnecting && !S.participantId) handleRoomNotFound();
+    }, 8000);
     connectSocket(room, name);
   } else {
     // Друг открыл ссылку впервые — лобби с префиллом кода.

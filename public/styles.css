@@ -448,6 +448,12 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .06); }
   cursor: not-allowed;
 }
 
+/* Кнопка fullscreen: SVG-иконки expand/compress переключаются классом обёртки */
+#btn-fullscreen svg { width: 20px; height: 20px; display: block; }
+.ico-compress { display: none; }
+.player-wrap.is-fullscreen .ico-expand { display: none; }
+.player-wrap.is-fullscreen .ico-compress { display: block; }
+
 .time {
   font-family: ui-monospace, Consolas, monospace;
   font-size: .82rem;
@@ -557,7 +563,87 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .06); }
 
 .upload-row { display: flex; align-items: center; gap: .75rem; margin-top: .75rem; }
 progress { flex: 1; height: .6rem; accent-color: var(--accent); }
-#upload-panel input[type="file"] { margin-top: .25rem; }
+/* Кастомная кнопка выбора файла: сам input скрыт (sr-only), стилизован <label> */
+input[type="file"].sr-only-file {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.file-btn {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  gap: .55rem;
+  margin-top: .25rem;
+  padding: .6rem 1.1rem;
+  border: 1px solid rgba(255, 255, 255, .14);
+  border-radius: 8px;
+  background: linear-gradient(135deg, #5b8cff 0%, #7a5cff 100%);
+  color: #fff;
+  font-size: .95rem;
+  cursor: pointer;
+  box-shadow: 0 4px 18px rgba(91, 140, 255, .35);
+  transition: background .18s, border-color .18s, box-shadow .18s, transform .12s;
+}
+
+.file-btn .file-ico { font-size: 1.05rem; line-height: 1; }
+
+/* Блик по кнопке файла (копия shine у button::after) */
+.file-btn::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -160%;
+  width: 55%;
+  height: 100%;
+  background: linear-gradient(105deg, transparent, rgba(255, 255, 255, .16), transparent);
+  transform: skewX(-20deg);
+  transition: left .5s ease;
+  pointer-events: none;
+}
+
+.file-btn:hover::after, .file-btn:focus-within::after { left: 160%; }
+
+.file-btn:hover {
+  background: linear-gradient(135deg, #6f9bff 0%, #8c70ff 100%);
+  border-color: rgba(255, 255, 255, .2);
+  box-shadow: 0 6px 26px rgba(91, 140, 255, .55);
+  transform: translateY(-1px);
+}
+
+.file-btn:active { transform: translateY(0) scale(.98); }
+/* Клавиатурная доступность: focus уходит на скрытый input —-ring на label */
+.file-btn:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Чип с именем и размером выбранного файла */
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  margin-top: .5rem;
+  max-width: 100%;
+  padding: .3rem .7rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(38, 42, 55, .7);
+  color: var(--text-muted);
+  font-size: .82rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-chip[hidden] { display: none; }
 
 /* ---------- Участники ---------- */
 
@@ -619,6 +705,15 @@ progress { flex: 1; height: .6rem; accent-color: var(--accent); }
 /* Кнопка выдачи/снятия прав админа у хоста */
 .admin-btn { font-size: .75rem; padding: .25rem .55rem; white-space: nowrap; }
 
+/* ---------- Подвал комнаты: кнопка «на главную» ---------- */
+
+.room-footer {
+  margin-top: 1.25rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--glass-border);
+  text-align: center;
+}
+
 /* ---------- Мобильная раскладка ---------- */
 
 @media (max-width: 760px) {
@@ -640,6 +735,7 @@ progress { flex: 1; height: .6rem; accent-color: var(--accent); }
   .admin-btn { min-height: 40px; padding: .45rem .8rem; font-size: .8rem; }
   .badge { padding: .15rem .5rem; }
 
+  .file-btn { min-height: 44px; }
   #video { max-height: 46vh; }
   .lobby-inner { max-width: 100%; }
 }
