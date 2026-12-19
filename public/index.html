@@ -89,8 +89,11 @@
             <div class="player-wrap" id="player-wrap">
               <video id="video" playsinline preload="auto"></video>
               <div class="player-overlay" id="player-overlay">
-                <input id="seek-bar" type="range" min="0" max="1000" value="0" step="1"
-                       title="Перемотка (←/→ ±5 с, ↑/↓ ±10 с)" aria-label="Позиция воспроизведения">
+                <div class="seek-wrap" id="seek-wrap">
+                  <input id="seek-bar" type="range" min="0" max="1000" value="0" step="1"
+                         title="Перемотка (←/→ ±5 с, ↑/↓ ±10 с)" aria-label="Позиция воспроизведения">
+                  <div id="seek-tooltip" hidden></div>
+                </div>
                 <div class="overlay-row">
                   <button id="btn-play" class="icon-btn" title="Воспроизвести/пауза (Space)" aria-label="Воспроизвести">▶</button>
                   <span id="time-label" class="time">0:00 / 0:00</span>
@@ -103,6 +106,7 @@
                     <option value="2">2×</option>
                   </select>
                   <button id="btn-mute" class="icon-btn ghost" title="Звук (локально, не влияет на синхронизацию)" aria-label="Выключить звук">🔊</button>
+                  <input id="volume-slider" type="range" min="0" max="100" value="100" step="1" title="Громкость" aria-label="Громкость">
                   <button id="btn-fullscreen" class="icon-btn" title="Полноэкранный режим (F)" aria-label="Полноэкранный режим">
                     <svg class="ico-expand" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
                     <svg class="ico-compress" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
@@ -113,7 +117,7 @@
 
             <!-- Подпись о хосте: у зрителей контролы отключены -->
             <p id="host-label" class="muted"></p>
-            <p class="hotkeys-hint muted">Space — пуск/пауза · ←/→ ±5 c · ↑/↓ ±10 c · F — во весь экран</p>
+            <p class="hotkeys-hint muted">Space — пуск/пауза · ←/→ ±5 c · ↑/↓ ±10 c · F — во весь экран · клик по видео — пуск/пауза · 2×клик — во весь экран</p>
           </div>
         </main>
 

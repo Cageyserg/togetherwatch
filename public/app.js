@@ -93,6 +93,9 @@ const timeLabelEl = $('time-label');
 const seekBarEl = $('seek-bar');
 const rateSelectEl = $('rate-select');
 const btnMute = $('btn-mute');
+const volumeSliderEl = $('volume-slider');
+const seekWrapEl = $('seek-wrap');
+const seekTooltipEl = $('seek-tooltip');
 const hostLabelEl = $('host-label');
 const videoFileEl = $('video-file');
 const btnUpload = $('btn-upload');
@@ -516,12 +519,51 @@ function uploadVideo(file) {
 //  SOCKET.IO: подключение и события
 // =====================================================================
 
+// t14: страховка от stuck-состояния лобби. Если 'room:joined' не пришёл за
+// JOIN_TIMEOUT_MS (сокет не-connectился, сервер молчит), возвращаемся в лобби
+// с понятной ошибкой и разблокированными кнопками — повторить попытку можно.
+const JOIN_TIMEOUT_MS = 9000;
+let joinWatchdogTimer = null;
+
+function stopJoinWatchdog() {
+  if (joinWatchdogTimer) { clearTimeout(joinWatchdogTimer); joinWatchdogTimer = null; }
+}
+
+function startJoinWatchdog() {
+  stopJoinWatchdog();
+  joinWatchdogTimer = setTimeout(() => {
+    joinWatchdogTimer = null;
+    if (S.participantId) return; // уже внутри — не мешаем
+    failJoinAttempt('Не удалось подключиться к комнате. Проверьте соединение и попробуйте ещё раз.');
+  }, JOIN_TIMEOUT_MS);
+}
+
+/** Прервать попытку входа: сокет закрываем, лобби видно, кнопки разблокированы. */
+function failJoinAttempt(msg) {
+  stopJoinWatchdog();
+  stopWatchdog();
+  flushControlTimers();
+  if (S.socket) { S.socket.disconnect(); S.socket = null; }
+  S.autoConnecting = false;
+  connStatusEl.textContent = '';
+  connStatusEl.className = 'muted';
+  if (S.roomId) joinCodeEl.value = S.roomId;
+  // Убираем ?room= из URL, чтобы refresh не пытался войти заново.
+  history.replaceState(null, '', location.pathname);
+  roomEl.hidden = true;
+  lobbyEl.hidden = false;
+  btnCreate.disabled = false;
+  btnJoin.disabled = false;
+  showLobbyError(msg);
+}
+
 function connectSocket(roomId, name) {
   S.roomId = roomId;
   S.name = name;
 
   const socket = io();
   S.socket = socket;
+  startJoinWatchdog(); // t14: без room:joined за JOIN_TIMEOUT_MS — ошибка+разблокировка
 
   socket.on('connect', () => {
     connStatusEl.textContent = 'Подключено';
@@ -537,6 +579,15 @@ function connectSocket(roomId, name) {
     socket.emit('room:join', joinPayload);
   });
 
+  // t14: ошибка соединения ДО входа в комнату — сразу ошибка+разблокировка кнопок,
+  // не ждём таймаут. Внутри комнаты (participantId задан) сокет.io сам
+  // переподключается — сюда не заходим.
+  socket.on('connect_error', () => {
+    if (!S.participantId && roomEl.hidden) {
+      failJoinAttempt('Не удалось подключиться к комнате. Проверьте соединение и попробуйте ещё раз.');
+    }
+  });
+
   socket.on('disconnect', () => {
     if (!S.socket) return; // отключились намеренно (например, ошибка входа) — статус уже сброшен
     connStatusEl.textContent = 'Переподключение…';
@@ -546,6 +597,7 @@ function connectSocket(roomId, name) {
   // 'room:joined' возвращает participantId и isHost (а также начальный снапшот)
   socket.on('room:joined', (data) => {
     S.autoConnecting = false;
+    stopJoinWatchdog();
     S.participantId = data.participantId;
     S.isHost = !!data.isHost;
     if (data.host) S.host = data.host;
@@ -604,24 +656,14 @@ function connectSocket(roomId, name) {
 
   // Ошибка входа в комнату (например, комната удалена — t12): возвращаемся
   // в лобби и показываем причину — и при автоподключении, и при ручном входе.
+  // t14: единая точка выхода — failJoinAttempt разблокирует кнопки.
   socket.on('error:room', (err) => {
     const raw = (err && err.error) || '';
     const notFound = raw === 'Room not found' || raw === 'not-found';
     const msg = notFound
       ? 'Комната не найдена или уже закрыта.'
       : (raw || 'Не удалось подключиться к комнате.');
-    stopWatchdog();
-    flushControlTimers();
-    if (S.socket) { S.socket.disconnect(); S.socket = null; }
-    S.autoConnecting = false;
-    connStatusEl.textContent = '';
-    connStatusEl.className = 'muted';
-    if (S.roomId) joinCodeEl.value = S.roomId;
-    // Убираем ?room= из URL, чтобы refresh не пытался войти заново.
-    history.replaceState(null, '', location.pathname);
-    roomEl.hidden = true;
-    lobbyEl.hidden = false;
-    showLobbyError(msg);
+    failJoinAttempt(msg);
   });
 
   socket.on('control:denied', () => {
@@ -653,16 +695,7 @@ async function fetchRoomState() {
 
 /** Комната исчезла (t12: автоудаление пустых комнат): мягко возвращаемся в лобби. */
 function handleRoomNotFound() {
-  stopWatchdog();
-  flushControlTimers();
-  if (S.socket) { S.socket.disconnect(); S.socket = null; }
-  S.autoConnecting = false;
-  connStatusEl.textContent = '';
-  connStatusEl.className = 'muted';
-  history.replaceState(null, '', location.pathname);
-  roomEl.hidden = true;
-  lobbyEl.hidden = false;
-  showLobbyError('Комната не найдена или уже закрыта.');
+  failJoinAttempt('Комната не найдена или уже закрыта.');
 }
 
 // =====================================================================
@@ -687,6 +720,7 @@ async function createRoom() {
   if (!name) { showLobbyError('Введите имя.'); return; }
   showLobbyError('');
   btnCreate.disabled = true;
+  btnJoin.disabled = true;
   try {
     const res = await fetch('/api/rooms', { method: 'POST' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -699,8 +733,7 @@ async function createRoom() {
 
     connectSocket(data.roomId, name);
   } catch (err) {
-    showLobbyError('Не удалось создать комнату. Попробуйте ещё раз.');
-    btnCreate.disabled = false;
+    failJoinAttempt('Не удалось создать комнату. Попробуйте ещё раз.');
   }
 }
 
@@ -710,6 +743,8 @@ function joinRoom() {
   if (!name) { showLobbyError('Введите имя.'); return; }
   if (!code) { showLobbyError('Введите код комнаты.'); return; }
   showLobbyError('');
+  btnCreate.disabled = true;
+  btnJoin.disabled = true;
   S.hostToken = sessionStorage.getItem(`tw_hostToken_${code}`) || null;
   rememberName(code, name);
   connectSocket(code, name);
@@ -717,6 +752,7 @@ function joinRoom() {
 
 /** Выход из комнаты: disconnect (сервер чистит участника), сброс состояния, возврат в лобби. */
 function leaveRoom() {
+  stopJoinWatchdog();
   stopWatchdog();
   flushControlTimers();
   if (S.socket) { S.socket.disconnect(); S.socket = null; }
@@ -748,6 +784,8 @@ function leaveRoom() {
   resetFilePicker();
   roomEl.hidden = true;
   lobbyEl.hidden = false;
+  btnCreate.disabled = false;
+  btnJoin.disabled = false;
   lobbyNameEl.focus();
 }
 
@@ -795,6 +833,18 @@ seekBarEl.addEventListener('change', () => {
   hostSeek(Math.round((parseFloat(seekBarEl.value) / 1000) * S.durationSec * 1000));
 });
 
+// t14: тултип с временем позиции при наведении на seek-bar (YouTube-style).
+seekWrapEl.addEventListener('pointermove', (e) => {
+  if (!S.durationSec) return;
+  const rect = seekWrapEl.getBoundingClientRect();
+  if (!rect || !rect.width) return;
+  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  seekTooltipEl.textContent = fmtTime(ratio * S.durationSec);
+  seekTooltipEl.style.left = `${ratio * 100}%`;
+  seekTooltipEl.hidden = false;
+});
+seekWrapEl.addEventListener('pointerleave', () => { seekTooltipEl.hidden = true; });
+
 rateSelectEl.addEventListener('change', () => {
   if (!canControl()) return;
   hostRate(parseFloat(rateSelectEl.value) || 1);
@@ -804,6 +854,14 @@ rateSelectEl.addEventListener('change', () => {
 btnMute.addEventListener('click', () => {
   videoEl.muted = !videoEl.muted;
   btnMute.textContent = videoEl.muted ? '🔇' : '🔊';
+});
+
+// t14: слайдер громкости (YouTube-style). Движение вверх снимает mute.
+volumeSliderEl.addEventListener('input', () => {
+  const v = Math.max(0, Math.min(1, parseFloat(volumeSliderEl.value) / 100));
+  videoEl.volume = v;
+  if (v === 0) { videoEl.muted = true; btnMute.textContent = '🔇'; }
+  else if (videoEl.muted) { videoEl.muted = false; btnMute.textContent = '🔊'; }
 });
 
 // ---------------------- Overlay-плеер: автоскрытие, клавиатура, fullscreen ----------------------
@@ -835,6 +893,7 @@ function hideOverlayNow() {
   if (overlayHideTimer) { clearTimeout(overlayHideTimer); overlayHideTimer = null; }
   playerOverlayEl.classList.add('hidden');
   playerWrapEl.classList.add('idle'); // cursor: none над видео
+  seekTooltipEl.hidden = true;
 }
 
 function scheduleOverlayHide() {
@@ -865,12 +924,36 @@ if (window.matchMedia && window.matchMedia('(hover: hover)').matches) {
   });
 }
 
+// t14: клик по видео (вне контролов) = play/pause; двойной клик = fullscreen.
+// Одиночный клик откладывается на ~250 мс, чтобы двойной не переключал play дважды.
+let lastTouchTs = 0;
+let videoClickTimer = null;
+
 // Тап по видео (не по контролам) — показать/скрыть overlay.
 playerWrapEl.addEventListener('touchstart', (e) => {
   if (e.target && e.target.closest && e.target.closest('.player-overlay')) return;
+  lastTouchTs = Date.now();
   const shown = !playerOverlayEl.classList.contains('hidden');
   if (shown) hideOverlayNow(); else showOverlayTemporarily();
 }, { passive: true });
+
+playerWrapEl.addEventListener('click', (e) => {
+  if (e.target && e.target.closest && e.target.closest('.player-overlay')) return;
+  if (Date.now() - lastTouchTs < 700) return; // тап обработан touchstart
+  if (videoClickTimer) return;
+  videoClickTimer = setTimeout(() => {
+    videoClickTimer = null;
+    showOverlayTemporarily();
+    if (canControl()) togglePlayByKey();
+  }, 250);
+});
+
+playerWrapEl.addEventListener('dblclick', (e) => {
+  if (e.target && e.target.closest && e.target.closest('.player-overlay')) return;
+  if (Date.now() - lastTouchTs < 700) return;
+  if (videoClickTimer) { clearTimeout(videoClickTimer); videoClickTimer = null; }
+  toggleFullscreen();
+});
 
 // События плеера: иконка play/pause + поведение overlay.
 videoEl.addEventListener('play', () => { updatePlayIcon(); scheduleOverlayHide(); });
