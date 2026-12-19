@@ -6,11 +6,14 @@
  *   3. HTTP Range serving (206 Partial Content)
  *   4. socket.io protocol: join, host model, control events, transfer,
  *      host-leave handover, late-join position math
+ *   5. auto-deletion: room + video file removed when the last participant
+ *      leaves; rejoin by the old code → 'Room not found'
  */
 'use strict';
 
 const { spawn } = require('child_process');
 const path = require('path');
+const fs = require('fs');
 const assert = require('assert');
 const { io: ioc } = require('socket.io-client');
 
@@ -396,8 +399,54 @@ async function main() {
       assert.ok(Array.isArray(body.admins), 'HTTP room view carries admins');
     });
 
-    host.disconnect();
-    await sleep(100);
+    const uploadsDir = path.join(__dirname, '..', 'uploads');
+
+    await step('last participant leaves → room deleted (GET 404, join denied, video file gone)', async () => {
+      // A separate room with its own video.
+      const created = await (await fetch(`${BASE}/api/rooms`, { method: 'POST' })).json();
+      const rid = created.roomId;
+      const fd = new FormData();
+      fd.append('file', new Blob([videoBuf], { type: 'video/mp4' }), 'gone.mp4');
+      fd.append('hostToken', created.hostToken);
+      const up = await fetch(`${BASE}/api/rooms/${rid}/video`, { method: 'POST', body: fd });
+      assert.strictEqual(up.status, 200);
+      const filePath = path.join(uploadsDir, `${rid}.mp4`);
+      assert.ok(fs.existsSync(filePath), 'video file exists on disk');
+
+      const guest = await connect();
+      const joinedP = once(guest, 'room:joined');
+      guest.emit('room:join', { roomId: rid, name: 'Гость' });
+      await joinedP;
+
+      // The only participant disconnects → the room must disappear entirely.
+      guest.disconnect();
+      await sleep(300);
+
+      const res = await fetch(`${BASE}/api/rooms/${rid}`);
+      assert.strictEqual(res.status, 404, 'room gone from HTTP API');
+      assert.ok(!fs.existsSync(filePath), 'video file removed from disk');
+
+      // Rejoining by the old code must fail with 'Room not found'.
+      const rejoiner = await connect();
+      const err = await new Promise((resolve) => {
+        rejoiner.once('error:room', resolve);
+        rejoiner.emit('room:join', { roomId: rid, name: 'Реджеинер' });
+      });
+      assert.strictEqual(err.error, 'Room not found');
+      rejoiner.disconnect();
+    });
+
+    await step('host alone leaves → room deleted too', async () => {
+      // Алиса is the last participant of the main room.
+      host.disconnect();
+      await sleep(300);
+      const res = await fetch(`${BASE}/api/rooms/${roomId}`);
+      assert.strictEqual(res.status, 404, 'main room gone after host disconnect');
+      assert.ok(
+        !fs.existsSync(path.join(uploadsDir, `${roomId}.mp4`)),
+        'main room video file removed from disk'
+      );
+    });
   } finally {
     child.kill();
   }

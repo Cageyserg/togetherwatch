@@ -156,6 +156,21 @@ function videoFilePath(room) {
   return room.video ? path.join(UPLOADS_DIR, room.video.filename) : null;
 }
 
+/**
+ * Remove a room completely once its last participant left: drop the Map
+ * entry and unlink its video file from disk. Synchronous removal — Node is
+ * single-threaded, so no other request can observe the room between the
+ * emptiness check and the deletion; a rejoin by the old code afterwards
+ * simply gets 'Room not found'.
+ */
+function destroyRoom(room) {
+  rooms.delete(room.id);
+  if (room.video) {
+    const filePath = videoFilePath(room);
+    if (filePath) fs.unlink(filePath, () => {});
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* HTTP app                                                           */
 /* ------------------------------------------------------------------ */
@@ -213,6 +228,13 @@ app.post('/api/rooms/:id/video', (req, res) => {
       return res.status(status).json({ error: err.message });
     }
     if (!req.file) return res.status(400).json({ error: 'No file uploaded (field: file)' });
+
+    // The room may have been deleted while the file was in flight (last
+    // participant left) — drop the orphaned file instead of resurrecting data.
+    if (!rooms.has(room.id)) {
+      fs.unlink(req.file.path, () => {});
+      return res.status(404).json({ error: 'Room not found' });
+    }
 
     // Remove a previously uploaded file for this room.
     if (room.video) {
@@ -370,6 +392,13 @@ io.on('connection', (socket) => {
     room.participants.delete(socket.id);
     room.sockets.delete(socket.id);
     room.admins.delete(socket.id);
+
+    // Last participant gone → delete the room (and its video file) entirely.
+    if (room.participants.size === 0) {
+      destroyRoom(room);
+      return;
+    }
+
     io.to(roomId).emit('room:event', { type: 'leave', participant: { id: socket.id } });
 
     // Host left: rights pass to the first remaining participant (by join time).
@@ -445,6 +474,11 @@ io.on('connection', (socket) => {
     prev.participants.delete(sock.id);
     prev.sockets.delete(sock.id);
     prev.admins.delete(sock.id);
+    if (prev.participants.size === 0) {
+      destroyRoom(prev);
+      roomId = null;
+      return;
+    }
     io.to(roomId).emit('room:event', { type: 'leave', participant: { id: sock.id } });
     if (prev.host && prev.host.id === sock.id) transferToFirstRemaining(prev);
     else io.to(roomId).emit('room:state', roomSnapshot(prev));
