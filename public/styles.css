@@ -366,7 +366,17 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .06); }
   flex: 1;
 }
 
-.room-main { flex: 1; min-width: 0; }
+.room-main {
+  flex: 1; min-width: 0;
+  /* grid: плеер-колонка забирает остаток, чат — своя колонка рядом (m01246) */
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px);
+  gap: 1.25rem; align-items: start;
+}
+/* Колонка плеера: ширина по контенту, остаток места занимает чат (m01246) */
+.player-col {
+  min-width: 0;
+  display: flex; flex-direction: column; gap: 1rem;
+}
 .room-side { width: 320px; flex-shrink: 0; display: flex; flex-direction: column; gap: 1rem; }
 
 /* Каскадное появление боковых карточек */
@@ -378,6 +388,10 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .06); }
 
 .player-wrap {
   position: relative;
+  /* Обёртка повторяет габариты видео: нет чёрных полей по бокам (m01246) */
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto;
   border-radius: var(--radius);
   overflow: hidden;
   background: #000;
@@ -386,9 +400,11 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .06); }
 }
 
 #video {
-  width: 100%;
-  max-width: 960px; /* вне полноэкранного режима видео не занимает весь экран (m00926) */
+  /* Элемент повторяет соотношение сторон видео: нет полей ни внутри, ни снаружи (m01246) */
+  max-width: 100%;
   max-height: 52vh;
+  width: auto;
+  height: auto;
   margin: 0 auto;
   background: #000;
   display: block;
@@ -802,6 +818,8 @@ input[type="file"].sr-only-file {
   border-color: rgba(91, 140, 255, .5);
   box-shadow: 0 0 0 1px rgba(91, 140, 255, .18), var(--glass-shadow);
 }
+/* Чат в главной колонке: grid-колонка рядом с плеером (m01246) */
+.room-main .chat-card { min-width: 0; }
 
 .chat-log {
   flex: 1;
@@ -887,6 +905,9 @@ input[type="file"].sr-only-file {
 
 @media (max-width: 760px) {
   .room-body { flex-direction: column; gap: 1rem; padding: 1rem; }
+  .room-main { grid-template-columns: minmax(0, 1fr); }
+  .player-col { width: 100%; }
+  .room-main .chat-card { width: 100%; }
   .room-side { width: 100%; }
   .room-header { padding: .8rem 1rem; }
   .room-error { padding: 0 1rem 1rem; }

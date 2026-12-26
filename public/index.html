@@ -55,6 +55,7 @@
 
       <div class="room-body">
         <main class="room-main">
+          <div class="player-col">
 
           <!-- Панель загрузки видео: видна создателю комнаты (есть hostToken) всегда —
                пока видео нет, грузит первое; когда видео уже играет, каждое следующее
@@ -121,6 +122,17 @@
             <p id="host-label" class="muted"></p>
             <p class="hotkeys-hint muted">Space — пуск/пауза · ←/→ ±5 c · ↑/↓ ±10 c · F — во весь экран · клик по видео — пуск/пауза · 2×клик — во весь экран</p>
           </div>
+          </div><!-- /player-col -->
+
+          <!-- Чат комнаты: в главной колонке — занимает место, освободившееся от видео -->
+          <div class="card chat-card">
+            <h3>Чат</h3>
+            <div id="chat-log" class="chat-log" role="log" aria-live="polite"></div>
+            <form id="chat-form" class="chat-form" autocomplete="off">
+              <input id="chat-input" type="text" maxlength="500" placeholder="Сообщение…" aria-label="Сообщение в чат">
+              <button id="chat-send" type="submit" class="ghost" title="Отправить" aria-label="Отправить сообщение">➤</button>
+            </form>
+          </div>
         </main>
 
         <aside class="room-side">
@@ -142,15 +154,6 @@
             <button id="btn-queue-skip" class="ghost queue-skip" title="Пропустить текущее видео и начать первое из очереди">▶ Пропустить текущее</button>
           </div>
 
-          <!-- Чат комнаты -->
-          <div class="card chat-card">
-            <h3>Чат</h3>
-            <div id="chat-log" class="chat-log" role="log" aria-live="polite"></div>
-            <form id="chat-form" class="chat-form" autocomplete="off">
-              <input id="chat-input" type="text" maxlength="500" placeholder="Сообщение…" aria-label="Сообщение в чат">
-              <button id="chat-send" type="submit" class="ghost" title="Отправить" aria-label="Отправить сообщение">➤</button>
-            </form>
-          </div>
         </aside>
       </div>
 
