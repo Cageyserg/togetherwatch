@@ -116,6 +116,10 @@ body::after {
 
 #app { min-height: 100%; display: flex; flex-direction: column; }
 
+/* Атрибут hidden должен побеждать display из авторских правил
+   (#lobby { display: flex } и т.п.) — иначе скрытые секции видны. */
+[hidden] { display: none !important; }
+
 .screen { flex: 1; }
 
 h1 { font-size: 2rem; margin: 0 0 .3rem; }
