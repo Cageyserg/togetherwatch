@@ -269,7 +269,9 @@ app.post('/api/rooms/:id/video', (req, res) => {
       room.rate = 1;
     } else {
       // A video is already loaded — join the queue instead of replacing it.
+      // Очередь держим в алфавитном порядке имён файлов (требование m00926).
       room.queue.push(meta);
+      room.queue.sort((a, b) => String(a.name || a.filename || '').localeCompare(String(b.name || b.filename || ''), 'ru', { sensitivity: 'base' }));
     }
     room.updatedAt = Date.now();
 

@@ -476,9 +476,17 @@ function canManageQueue() {
 
 function renderQueue() {
   queueCountEl.textContent = S.queue.length ? `(${S.queue.length})` : '';
-  queueCardEl.hidden = S.queue.length === 0;
+  // Карточка очереди видна хосту/админу ВСЕГДА (иначе непонятно, куда встают новые
+  // видео), и всем — как только в очереди что-то есть.
+  queueCardEl.hidden = S.queue.length === 0 && !canManageQueue();
   queueListEl.innerHTML = '';
   btnQueueSkipEl.hidden = !canManageQueue();
+  if (S.queue.length === 0) {
+    const empty = document.createElement('li');
+    empty.className = 'queue-empty muted';
+    empty.textContent = 'Очередь пуста. Загрузите видео — оно встанет сюда в алфавитном порядке.';
+    queueListEl.appendChild(empty);
+  }
   for (const item of S.queue) {
     const li = document.createElement('li');
     li.className = 'queue-item';
@@ -595,19 +603,22 @@ function setHasVideo(hasVideo, videoInfo) {
       : 'Видео в комнате ещё нет. Загрузить его может только создатель комнаты.';
   }
   playerPanelEl.hidden = !hasVideo;
-  if (hasVideo) showOverlayTemporarily(); // контролы видны, пока не начали играть
 
   if (hasVideo && !S.videoSrcSet) {
     // Раздача видео через HTTP Range на /v/:roomId
     videoEl.src = `/v/${encodeURIComponent(S.roomId)}`;
     S.videoSrcSet = true;
     videoEl.load();
+    // Оверлей с контролами показываем один раз — когда видео впервые появляется.
+    // НЕ на каждом снапшоте: watchdog шлёт room:state каждые несколько секунд, и
+    // из-за этого контролы/курсор сами выскакивали во время просмотра (баг m00926).
+    showOverlayTemporarily();
   }
   renderHostLabel();
 }
 
 /** Загрузка видео создателем комнаты: POST /api/rooms/:id/video (file + hostToken), прогресс через XHR. */
-function uploadVideo(file) {
+function uploadVideo(file, onDone) {
   const fd = new FormData();
   fd.append('file', file);
   fd.append('hostToken', S.hostToken);
@@ -632,6 +643,7 @@ function uploadVideo(file) {
       let queued = false;
       try { queued = !!(JSON.parse(xhr.responseText) || {}).queued; } catch {}
       uploadStatusEl.textContent = queued ? 'Видео добавлено в очередь!' : 'Видео загружено!';
+      if (onDone) { onDone(); return; } // мультизагрузка: следующий файл запустит uploadFiles
       resetFilePicker();
       // Сервер разошлёт 'video:ready' всем; применём снапшот локально на всякий случай.
       S.socket && S.socket.emit('sync:request');
@@ -1247,18 +1259,40 @@ document.addEventListener('keydown', (e) => {
 });
 
 videoFileEl.addEventListener('change', () => {
-  // Кастомная кнопка: показываем имя и размер выбранного файла чипом под кнопкой.
-  const file = videoFileEl.files && videoFileEl.files[0];
-  if (!file) { resetFilePicker(); return; }
+  // Кастомная кнопка: чип под кнопкой показывает выбранные файлы (можно несколько).
+  const files = videoFileEl.files && videoFileEl.files.length
+    ? Array.prototype.slice.call(videoFileEl.files)
+    : [];
+  if (!files.length) { resetFilePicker(); return; }
   fileBtnTextEl.textContent = 'Другое видео…';
-  fileChipEl.textContent = `🎬 ${file.name} · ${fmtSize(file.size)}`;
+  if (files.length === 1) {
+    fileChipEl.textContent = `🎬 ${files[0].name} · ${fmtSize(files[0].size)}`;
+  } else {
+    const total = files.reduce((acc, f) => acc + (f.size || 0), 0);
+    fileChipEl.textContent = `🎬 Файлов выбрано: ${files.length} · ${fmtSize(total)}`;
+  }
   fileChipEl.hidden = false;
   btnUpload.disabled = false;
 });
 btnUpload.addEventListener('click', () => {
-  const file = videoFileEl.files && videoFileEl.files[0];
-  if (file && S.hostToken) uploadVideo(file);
+  const files = videoFileEl.files && videoFileEl.files.length
+    ? Array.prototype.slice.call(videoFileEl.files)
+    : [];
+  if (!files.length || !S.hostToken) return;
+  uploadFiles(files, 0);
 });
+
+// Последовательная загрузка нескольких файлов: следующий стартует после ответа
+// на предыдущий (параллельные POST переполняют буфер сервера).
+function uploadFiles(files, i) {
+  if (i >= files.length) {
+    uploadStatusEl.textContent = `Загружено файлов: ${files.length}. Очередь выстроена по алфавиту.`;
+    resetFilePicker();
+    S.socket && S.socket.emit('sync:request');
+    return;
+  }
+  uploadVideo(files[i], () => uploadFiles(files, i + 1));
+}
 
 // ---------------------- События плеера ----------------------
 

@@ -363,7 +363,7 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .06); }
 }
 
 .room-main { flex: 1; min-width: 0; }
-.room-side { width: 280px; flex-shrink: 0; display: flex; flex-direction: column; gap: 1rem; }
+.room-side { width: 320px; flex-shrink: 0; display: flex; flex-direction: column; gap: 1rem; }
 
 /* Каскадное появление боковых карточек */
 .room-side .card + .card { animation-delay: .07s; }
@@ -383,7 +383,9 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .06); }
 
 #video {
   width: 100%;
-  max-height: 62vh;
+  max-width: 960px; /* вне полноэкранного режима видео не занимает весь экран (m00926) */
+  max-height: 52vh;
+  margin: 0 auto;
   background: #000;
   display: block;
 }
@@ -786,10 +788,16 @@ input[type="file"].sr-only-file {
 .q-del:hover { color: var(--danger); border-color: var(--danger); }
 
 .queue-skip { margin-top: .6rem; width: 100%; font-size: .85rem; }
+.queue-empty { font-size: .85rem; padding: .3rem 0; }
 
 /* ---------- Чат комнаты ---------- */
 
-.chat-card { display: flex; flex-direction: column; min-height: 0; }
+/* Чат — акцентная рамка, чтобы он был приметнее (m00926) */
+.chat-card {
+  display: flex; flex-direction: column; min-height: 0;
+  border-color: rgba(91, 140, 255, .5);
+  box-shadow: 0 0 0 1px rgba(91, 140, 255, .18), var(--glass-shadow);
+}
 
 .chat-log {
   flex: 1;
@@ -797,7 +805,7 @@ input[type="file"].sr-only-file {
   display: flex;
   flex-direction: column;
   gap: .5rem;
-  max-height: 300px;
+  max-height: 420px;
   padding-right: .2rem;
 }
 
@@ -806,6 +814,7 @@ input[type="file"].sr-only-file {
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: .4rem .55rem;
+  font-size: .92rem;
 }
 /* Свои сообщения — мягкий акцент, чтобы отличать от чужих */
 .chat-msg.me { background: rgba(91, 140, 255, .10); border-color: rgba(91, 140, 255, .45); }
@@ -898,7 +907,7 @@ input[type="file"].sr-only-file {
 
   /* Очередь и чат на мобильных: компактнее, тосты у края */
   #queue-list { max-height: 160px; }
-  .chat-log { max-height: 200px; }
+  .chat-log { max-height: 260px; }
   .queue-item, .chat-msg { padding: .5rem .6rem; }
   .toasts { right: .6rem; bottom: .6rem; }
 }
