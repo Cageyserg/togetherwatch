@@ -753,6 +753,114 @@ input[type="file"].sr-only-file {
 /* Кнопка выдачи/снятия прав админа у хоста */
 .admin-btn { font-size: .75rem; padding: .25rem .55rem; white-space: nowrap; }
 
+/* ---------- Очередь видео ---------- */
+
+#queue-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .35rem; max-height: 220px; overflow-y: auto; }
+
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  background: rgba(38, 42, 55, .7);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: .4rem .55rem;
+  font-size: .88rem;
+}
+
+.q-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.q-meta { font-size: .75rem; flex-shrink: 0; }
+
+.q-del {
+  flex-shrink: 0;
+  background: none;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: .75rem;
+  line-height: 1;
+  padding: .3rem .45rem;
+  transition: color .15s, border-color .15s;
+}
+.q-del:hover { color: var(--danger); border-color: var(--danger); }
+
+.queue-skip { margin-top: .6rem; width: 100%; font-size: .85rem; }
+
+/* ---------- Чат комнаты ---------- */
+
+.chat-card { display: flex; flex-direction: column; min-height: 0; }
+
+.chat-log {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+  max-height: 300px;
+  padding-right: .2rem;
+}
+
+.chat-msg {
+  background: rgba(38, 42, 55, .7);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: .4rem .55rem;
+}
+/* Свои сообщения — мягкий акцент, чтобы отличать от чужих */
+.chat-msg.me { background: rgba(91, 140, 255, .10); border-color: rgba(91, 140, 255, .45); }
+
+.c-head { display: flex; align-items: baseline; gap: .4rem; margin-bottom: .15rem; }
+.c-name {
+  font-size: .78rem;
+  font-weight: 600;
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.c-time { font-size: .68rem; margin-left: auto; flex-shrink: 0; }
+.c-text { font-size: .88rem; line-height: 1.35; word-break: break-word; white-space: pre-wrap; }
+
+.chat-form { display: flex; gap: .45rem; margin-top: .55rem; }
+.chat-form input { flex: 1; min-width: 0; }
+.chat-form button { flex-shrink: 0; }
+
+/* ---------- Тосты (заход/уход участников) ---------- */
+
+.toasts {
+  position: fixed;
+  right: 1rem;
+  bottom: 1rem;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+  pointer-events: none;
+  max-width: min(320px, calc(100vw - 2rem));
+}
+
+.toast {
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  padding: .55rem .8rem;
+  font-size: .85rem;
+  box-shadow: var(--glass-shadow);
+  animation: toast-in .25s ease;
+  transition: opacity .35s, transform .35s;
+}
+.toast.join { border-color: rgba(76, 217, 123, .5); }
+.toast.leave { border-color: rgba(255, 107, 107, .5); }
+.toast.leaving { opacity: 0; transform: translateY(8px); }
+
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(10px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
 /* ---------- Подвал комнаты: кнопка «на главную» ---------- */
 
 .room-footer {
@@ -787,6 +895,12 @@ input[type="file"].sr-only-file {
   .file-btn { min-height: 44px; }
   #video { max-height: 46vh; }
   .lobby-inner { max-width: 100%; }
+
+  /* Очередь и чат на мобильных: компактнее, тосты у края */
+  #queue-list { max-height: 160px; }
+  .chat-log { max-height: 200px; }
+  .queue-item, .chat-msg { padding: .5rem .6rem; }
+  .toasts { right: .6rem; bottom: .6rem; }
 }
 
 /* Узкие экраны: убираем анимированные слои фона и упрощаем blur (производительность) */

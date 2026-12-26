@@ -400,6 +400,101 @@ async function main() {
     });
 
     const uploadsDir = path.join(__dirname, '..', 'uploads');
+    const prefixFiles = () => fs.readdirSync(uploadsDir).filter((f) => f.startsWith(`${roomId}-`));
+    let queuedFile = null;
+
+    // ---- Очередь / чат / пропуск / удаление из очереди (новые фичи) ----
+
+    await step('queue: second upload is queued; snapshot + HTTP view carry queue/chat', async () => {
+      const clipFile = prefixFiles()[0]; // только clip.mp4 загружен на текущий момент
+      assert.ok(clipFile, 'current clip file on disk');
+      const before = new Set(fs.readdirSync(uploadsDir));
+      const fd = new FormData();
+      fd.append('file', new Blob([videoBuf], { type: 'video/mp4' }), 'second.mp4');
+      fd.append('hostToken', hostToken);
+      const res = await fetch(`${BASE}/api/rooms/${roomId}/video`, { method: 'POST', body: fd });
+      const body = await res.json();
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(body.ok, true);
+      assert.strictEqual(body.queued, true, 'second upload lands in queue');
+      assert.strictEqual(body.video.name, 'second.mp4', 'response carries the queued item');
+      assert.ok(body.video.filename, 'queued item has filename');
+      const added = fs.readdirSync(uploadsDir).filter((f) => !before.has(f));
+      assert.strictEqual(added.length, 1, 'exactly one file added');
+      queuedFile = added[0];
+      const st = await roomState(host);
+      assert.strictEqual(st.queue.length, 1);
+      assert.strictEqual(st.queue[0].name, 'second.mp4');
+      assert.ok(Array.isArray(st.chat) && st.chat.length === 0, 'chat starts empty');
+      assert.strictEqual(st.video.name, 'clip.mp4', 'current video unchanged');
+      const api = await (await fetch(`${BASE}/api/rooms/${roomId}`)).json();
+      assert.strictEqual(api.queue.length, 1, 'HTTP view carries queue');
+      assert.ok(Array.isArray(api.chat), 'HTTP view carries chat');
+    });
+
+    await step('chat:message → broadcast with id/name/text/ts; persists in snapshot', async () => {
+      const p = once(host, 'chat:message');
+      host.emit('chat:message', { text: '  привет всем!  ' });
+      const msg = await p;
+      assert.ok(msg.id && msg.id.length >= 8, 'message id present');
+      assert.strictEqual(msg.name, 'Алиса');
+      assert.strictEqual(msg.text, 'привет всем!', 'text trimmed');
+      assert.ok(msg.ts > 0);
+      // Пустое сообщение игнорируется сервером.
+      host.emit('chat:message', { text: '   ' });
+      const st = await roomState(host);
+      assert.strictEqual(st.chat.length, 1);
+      assert.strictEqual(st.chat[0].text, 'привет всем!');
+    });
+
+    await step('control:skip promotes queue head, resets playback, unlinks old file', async () => {
+      const clipFile = prefixFiles().find((f) => f !== queuedFile);
+      const readyP = once(host, 'room:event');
+      host.emit('control:skip');
+      const ev = await readyP;
+      assert.strictEqual(ev.type, 'video:ready');
+      assert.strictEqual(ev.skipped, true);
+      assert.strictEqual(ev.video.name, 'second.mp4');
+      assert.ok(!fs.existsSync(path.join(uploadsDir, clipFile)), 'previous clip unlinked');
+      assert.ok(fs.existsSync(path.join(uploadsDir, queuedFile)), 'queued file kept');
+      const st = await roomState(host);
+      assert.strictEqual(st.queue.length, 0, 'queue emptied');
+      assert.strictEqual(st.video.name, 'second.mp4');
+      assert.strictEqual(st.state, 'idle', 'playback reset to idle');
+      assert.strictEqual(st.positionMs, 0);
+      assert.strictEqual(st.rate, 1);
+    });
+
+    await step('control:skip with empty queue → control:denied queue-empty', async () => {
+      const deniedP = once(host, 'control:denied');
+      host.emit('control:skip');
+      assert.strictEqual((await deniedP).reason, 'queue-empty');
+    });
+
+    await step('control:queue-remove drops item + file; unknown item denied', async () => {
+      const before = new Set(fs.readdirSync(uploadsDir));
+      const fd = new FormData();
+      fd.append('file', new Blob([videoBuf], { type: 'video/mp4' }), 'third.mp4');
+      fd.append('hostToken', hostToken);
+      const res = await fetch(`${BASE}/api/rooms/${roomId}/video`, { method: 'POST', body: fd });
+      const body = await res.json();
+      assert.strictEqual(body.queued, true);
+      const thirdFile = fs.readdirSync(uploadsDir).find((f) => !before.has(f));
+      assert.ok(thirdFile, 'third file on disk');
+      const removedP = once(host, 'room:event');
+      host.emit('control:queue-remove', { filename: body.video.filename });
+      const ev = await removedP;
+      assert.strictEqual(ev.type, 'queue:removed');
+      assert.strictEqual(ev.filename, body.video.filename);
+      assert.ok(!fs.existsSync(path.join(uploadsDir, thirdFile)), 'removed file unlinked');
+      const st = await roomState(host);
+      assert.strictEqual(st.queue.length, 0);
+      assert.strictEqual(st.video.name, 'second.mp4', 'current video untouched');
+      // Неизвестный элемент → отказ.
+      const deniedP = once(host, 'control:denied');
+      host.emit('control:queue-remove', { filename: 'no-such-file.mp4' });
+      assert.strictEqual((await deniedP).reason, 'queue-item-not-found');
+    });
 
     await step('last participant leaves → room deleted (GET 404, join denied, video file gone)', async () => {
       // A separate room with its own video.
@@ -410,8 +505,10 @@ async function main() {
       fd.append('hostToken', created.hostToken);
       const up = await fetch(`${BASE}/api/rooms/${rid}/video`, { method: 'POST', body: fd });
       assert.strictEqual(up.status, 200);
-      const filePath = path.join(uploadsDir, `${rid}.mp4`);
-      assert.ok(fs.existsSync(filePath), 'video file exists on disk');
+      // Filenames are unique per upload now: locate the room's file by prefix.
+      const roomFile = fs.readdirSync(uploadsDir).find((f) => f.startsWith(`${rid}-`));
+      assert.ok(roomFile, 'video file exists on disk');
+      const filePath = path.join(uploadsDir, roomFile);
 
       const guest = await connect();
       const joinedP = once(guest, 'room:joined');
@@ -442,10 +539,8 @@ async function main() {
       await sleep(300);
       const res = await fetch(`${BASE}/api/rooms/${roomId}`);
       assert.strictEqual(res.status, 404, 'main room gone after host disconnect');
-      assert.ok(
-        !fs.existsSync(path.join(uploadsDir, `${roomId}.mp4`)),
-        'main room video file removed from disk'
-      );
+      const leftover = fs.readdirSync(uploadsDir).filter((f) => f.startsWith(`${roomId}-`));
+      assert.strictEqual(leftover.length, 0, 'main room video file removed from disk');
     });
   } finally {
     child.kill();

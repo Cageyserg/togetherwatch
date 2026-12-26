@@ -20,7 +20,8 @@
  *     -> 'sync:request'
  *     <- 'room:joined' {participantId, isHost, ...}
  *     <- 'room:state'  снапшот {state, positionMs, rate, serverTs, host, participants, ...}
- *     <- 'room:event'  {type:'join'|'leave'|'video:ready'|'control-transfer', ...}
+ *     <- 'room:event'  {type:'join'|'leave'|'video:ready'|'control-transfer'|'queue:added'|'queue:removed', ...}
+ *     <- 'chat:message' {id, name, text, ts} — сообщение чата комнаты
  *     <- 'control:denied'
  *
  * Модель прав: контролы play/pause/seek/rate — у хоста ИЛИ назначенных
@@ -64,6 +65,8 @@ const S = {
   durationSec: 0,         // реальная длительность видео из метаданных
   videoSrcSet: false,
   seeking: false,         // идёт перетаскивание бегунка: снапшоты не двигают плеер
+  queue: [],              // [{filename, name, size, mime}] — видео после текущего
+  chat: [],               // [{id, name, text, ts}] — сообщения чата комнаты
 };
 
 // ---------------------- DOM ----------------------
@@ -105,9 +108,18 @@ const btnFullscreenEl = $('btn-fullscreen');
 const btnLeaveRoomEl = $('btn-leave-room');
 const uploadProgressEl = $('upload-progress');
 const uploadStatusEl = $('upload-status');
+const uploadHintEl = $('upload-hint');
 const participantListEl = $('participant-list');
 const participantsCountEl = $('participants-count');
 const roomErrorEl = $('room-error');
+const queueCardEl = $('queue-card');
+const queueListEl = $('queue-list');
+const queueCountEl = $('queue-count');
+const btnQueueSkipEl = $('btn-queue-skip');
+const chatLogEl = $('chat-log');
+const chatFormEl = $('chat-form');
+const chatInputEl = $('chat-input');
+const toastsEl = $('toasts');
 
 // ---------------------- Утилиты ----------------------
 
@@ -322,6 +334,8 @@ function onSnapshot(snap) {
   if (Array.isArray(snap.admins)) {
     S.admins = snap.admins;
   }
+  if (Array.isArray(snap.queue)) { S.queue = snap.queue; renderQueue(); }
+  if (Array.isArray(snap.chat)) { S.chat = snap.chat; renderChat(); }
   if (typeof snap.hasVideo === 'boolean') {
     S.hasVideoSeen = true;
     setHasVideo(snap.hasVideo, snap.video || null);
@@ -452,6 +466,118 @@ function renderParticipants() {
 }
 
 // =====================================================================
+//  ОЧЕРЕДЬ ВИДЕО И ЧАТ КОМНАТЫ
+// =====================================================================
+
+/** Очередью управляют хост и админы (решение пользователя, m00046). */
+function canManageQueue() {
+  return S.isHost || S.admins.includes(S.participantId);
+}
+
+function renderQueue() {
+  queueCountEl.textContent = S.queue.length ? `(${S.queue.length})` : '';
+  queueCardEl.hidden = S.queue.length === 0;
+  queueListEl.innerHTML = '';
+  btnQueueSkipEl.hidden = !canManageQueue();
+  for (const item of S.queue) {
+    const li = document.createElement('li');
+    li.className = 'queue-item';
+
+    const name = document.createElement('span');
+    name.className = 'q-name';
+    name.textContent = item.name || item.filename || 'Видео';
+    name.title = name.textContent;
+    li.appendChild(name);
+
+    const meta = document.createElement('span');
+    meta.className = 'q-meta muted';
+    meta.textContent = item.size ? fmtSize(item.size) : '';
+    li.appendChild(meta);
+
+    if (canManageQueue()) {
+      const del = document.createElement('button');
+      del.className = 'q-del';
+      del.textContent = '✕';
+      del.title = 'Убрать из очереди';
+      del.setAttribute('aria-label', `Убрать «${name.textContent}» из очереди`);
+      del.addEventListener('click', () => {
+        if (S.socket) S.socket.emit('control:queue-remove', { filename: item.filename });
+      });
+      li.appendChild(del);
+    }
+    queueListEl.appendChild(li);
+  }
+}
+
+btnQueueSkipEl.addEventListener('click', () => {
+  if (S.socket) S.socket.emit('control:skip');
+});
+
+// ---------------------- Чат ----------------------
+
+function fmtChatTime(ts) {
+  const d = new Date(ts);
+  return isNaN(d.getTime()) ? '' : d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+}
+
+function appendChatMessage(msg) {
+  const div = document.createElement('div');
+  div.className = 'chat-msg';
+  if (msg.name && msg.name === S.name) div.classList.add('me');
+
+  const head = document.createElement('div');
+  head.className = 'c-head';
+  const nm = document.createElement('span');
+  nm.className = 'c-name';
+  nm.textContent = msg.name || 'Гость';
+  head.appendChild(nm);
+  const tm = document.createElement('span');
+  tm.className = 'c-time muted';
+  tm.textContent = fmtChatTime(msg.ts);
+  head.appendChild(tm);
+  div.appendChild(head);
+
+  const body = document.createElement('div');
+  body.className = 'c-text';
+  body.textContent = msg.text;
+  div.appendChild(body);
+
+  // Автоскролл вниз, только если пользователь не подскроллил лог вверх.
+  const nearBottom = chatLogEl.scrollHeight - chatLogEl.scrollTop - chatLogEl.clientHeight < 80;
+  chatLogEl.appendChild(div);
+  if (nearBottom) chatLogEl.scrollTop = chatLogEl.scrollHeight;
+}
+
+function renderChat() {
+  chatLogEl.innerHTML = '';
+  for (const msg of S.chat) appendChatMessage(msg);
+  chatLogEl.scrollTop = chatLogEl.scrollHeight;
+}
+
+chatFormEl.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const text = (chatInputEl.value || '').trim();
+  if (!text || !S.socket) return;
+  S.socket.emit('chat:message', { text });
+  chatInputEl.value = '';
+});
+
+// ---------------------- Тосты (заход/уход участников) ----------------------
+
+function showToast(text, kind) {
+  if (!toastsEl) return;
+  const t = document.createElement('div');
+  t.className = 'toast' + (kind ? ` ${kind}` : '');
+  t.textContent = text;
+  toastsEl.appendChild(t);
+  while (toastsEl.children.length > 4) toastsEl.removeChild(toastsEl.firstChild);
+  setTimeout(() => {
+    t.classList.add('leaving');
+    setTimeout(() => t.remove(), 400);
+  }, 4000);
+}
+
+// =====================================================================
 //  ВИДЕО: загрузка и переключение панелей
 // =====================================================================
 
@@ -459,8 +585,15 @@ function setHasVideo(hasVideo, videoInfo) {
   S.hasVideo = hasVideo;
   if (videoInfo) S.videoInfo = videoInfo;
 
-  uploadPanelEl.hidden = !(hasVideo === false && S.hostToken);
+  // Панель загрузки видна хосту ВСЕГДА: пока видео нет — грузит первое,
+  // когда видео уже играет — каждое следующее становится очередью.
+  uploadPanelEl.hidden = !S.hostToken;
   waitingVideoEl.hidden = !(hasVideo === false && !S.hostToken);
+  if (uploadHintEl) {
+    uploadHintEl.textContent = hasVideo
+      ? 'Новое видео встанет в очередь и включится автоматически.'
+      : 'Видео в комнате ещё нет. Загрузить его может только создатель комнаты.';
+  }
   playerPanelEl.hidden = !hasVideo;
   if (hasVideo) showOverlayTemporarily(); // контролы видны, пока не начали играть
 
@@ -496,7 +629,9 @@ function uploadVideo(file) {
   xhr.onload = () => {
     btnUpload.disabled = false;
     if (xhr.status >= 200 && xhr.status < 300) {
-      uploadStatusEl.textContent = 'Видео загружено!';
+      let queued = false;
+      try { queued = !!(JSON.parse(xhr.responseText) || {}).queued; } catch {}
+      uploadStatusEl.textContent = queued ? 'Видео добавлено в очередь!' : 'Видео загружено!';
       resetFilePicker();
       // Сервер разошлёт 'video:ready' всем; применём снапшот локально на всякий случай.
       S.socket && S.socket.emit('sync:request');
@@ -603,6 +738,8 @@ function connectSocket(roomId, name) {
     if (data.host) S.host = data.host;
     if (Array.isArray(data.participants)) S.participants = data.participants;
     if (Array.isArray(data.admins)) S.admins = data.admins;
+    if (Array.isArray(data.queue)) { S.queue = data.queue; renderQueue(); }
+    if (Array.isArray(data.chat)) { S.chat = data.chat; renderChat(); }
     // Начальный снапшот из room:joined применяем сразу — контролы
     // активируются по isHost/админам, плеер встаёт на позицию сервера.
     if (typeof data.state === 'string') applySnapshotToPlayer(data);
@@ -617,6 +754,14 @@ function connectSocket(roomId, name) {
   // Эхо состояния: применяется ВСЕГДА (и после чужих control-действий, и по sync:request)
   socket.on('room:state', (snap) => onSnapshot(snap));
 
+  // Чат: сервер — источник истины, своё сообщение вернётся эхом.
+  socket.on('chat:message', (msg) => {
+    if (!msg || typeof msg.text !== 'string') return;
+    S.chat.push(msg);
+    if (S.chat.length > 200) S.chat.splice(0, S.chat.length - 200);
+    appendChatMessage(msg);
+  });
+
   socket.on('room:event', (ev) => {
     if (!ev || !ev.type) return;
     switch (ev.type) {
@@ -624,6 +769,7 @@ function connectSocket(roomId, name) {
         if (ev.participant && !S.participants.some(p => p.id === ev.participant.id)) {
           S.participants.push(ev.participant);
           renderParticipants();
+          showToast(`Новый участник: ${ev.participant.name || 'Гость'}`, 'join');
         }
         break;
       case 'leave': {
@@ -632,12 +778,27 @@ function connectSocket(roomId, name) {
         S.participants = S.participants.filter(p => p.id !== goneId);
         S.admins = S.admins.filter(id => id !== goneId);
         renderParticipants();
+        const goneName = (ev.participant && ev.participant.name) || 'Гость';
+        showToast(`Участник вышел: ${goneName}`, 'leave');
         break;
       }
       case 'video:ready':
         // Видео загрузили все — начинаем синхронно: применяем свежий снапшот.
         setHasVideo(true, ev.video || null);
+        if (ev.skipped) showToast('Сейчас играет следующее видео из очереди', 'info');
         socket.emit('sync:request');
+        break;
+      case 'queue:added':
+        // Кто-то загрузил видео поверх текущего — оно в очереди (не текущее).
+        if (ev.item && !S.queue.some(q => q.filename === ev.item.filename)) {
+          S.queue.push(ev.item);
+          renderQueue();
+          showToast(`В очереди: ${ev.item.name || 'видео'}`, 'info');
+        }
+        break;
+      case 'queue:removed':
+        S.queue = S.queue.filter(q => q.filename !== ev.filename);
+        renderQueue();
         break;
       case 'control-transfer':
         // Хост-логика: обновить host/isHost и включить/выключить контролы у всех клиентов.
@@ -666,9 +827,13 @@ function connectSocket(roomId, name) {
     failJoinAttempt(msg);
   });
 
-  socket.on('control:denied', () => {
+  socket.on('control:denied', (err) => {
     // Мягкий баннер: UI не ломается, контролы просто не сработали.
-    showRoomError('Управлять воспроизведением может только хост или админ.');
+    const reason = (err && (err.reason || err.error)) || '';
+    const msg = reason === 'queue-empty' ? 'Очередь пуста — пропускать нечего.'
+      : reason === 'queue-item-not-found' ? 'Этого видео уже нет в очереди.'
+      : 'Управлять воспроизведением может только хост или админ.';
+    showRoomError(msg);
     // Откат оптимистичного состояния: пересинхронизируемся с сервером.
     if (S.socket) S.socket.emit('sync:request');
   });
@@ -688,6 +853,8 @@ async function fetchRoomState() {
     if (data.host) S.host = data.host;
     if (Array.isArray(data.participants)) S.participants = data.participants;
     if (Array.isArray(data.admins)) S.admins = data.admins;
+    if (Array.isArray(data.queue)) { S.queue = data.queue; renderQueue(); }
+    if (Array.isArray(data.chat)) { S.chat = data.chat; renderChat(); }
     renderHostLabel();
     renderParticipants();
   } catch { /* сокет-снапшот приоритетнее */ }
@@ -774,6 +941,7 @@ function leaveRoom() {
   S.hasVideo = false; S.videoInfo = null; S.hasVideoSeen = false; S.hasVideoFetchTried = false;
   S.snap = null; S.durationSec = 0; S.videoSrcSet = false; S.seeking = false;
   S.autoConnecting = false;
+  S.queue = []; S.chat = [];
   // UI: лобби вместо комнаты, ошибки/статус/загрузка сброшены.
   roomErrorEl.hidden = true; roomErrorEl.textContent = '';
   showLobbyError('');
@@ -782,6 +950,10 @@ function leaveRoom() {
   uploadStatusEl.textContent = '';
   uploadProgressEl.hidden = true;
   resetFilePicker();
+  queueListEl.innerHTML = '';
+  queueCountEl.textContent = '';
+  queueCardEl.hidden = true;
+  chatLogEl.innerHTML = '';
   roomEl.hidden = true;
   lobbyEl.hidden = false;
   btnCreate.disabled = false;
@@ -900,8 +1072,12 @@ function scheduleOverlayHide() {
   if (overlayHideTimer) clearTimeout(overlayHideTimer);
   overlayHideTimer = setTimeout(() => {
     overlayHideTimer = null;
-    // Скрываем, только если видео играет и фокус не внутри контролов.
-    if (!videoEl.paused && !playerWrapEl.matches(':focus-within')) {
+    // Скрываем, только если видео играет. Фокус на кнопках контролов НЕ мешает
+    // автоскрытию (иначе после клика по «плей» полоска висела вечно — баг из
+    // m00046). Не пряжем, пока фокус на ползунке/селекте — с ними работают.
+    const ae = document.activeElement;
+    const activeIsControl = ae === seekBarEl || ae === volumeSliderEl || ae === rateSelectEl;
+    if (!videoEl.paused && !activeIsControl) {
       playerOverlayEl.classList.add('hidden');
       playerWrapEl.classList.add('idle');
     }
@@ -973,7 +1149,8 @@ function fsElement() {
 }
 
 function toggleFullscreen() {
-  if (!FS_SUPPORTED) return;
+  // Ранний выход по FS_SUPPORTED убран: на iOS element-fullscreen нет, но <video>
+  // умеет webkitEnterFullscreen — fallback ниже был недостижим (баг).
   if (fsElement()) {
     const exit = document.exitFullscreen || document.webkitExitFullscreen ||
       document.mozCancelFullScreen || document.msExitFullscreen;
@@ -995,8 +1172,10 @@ function toggleFullscreen() {
   }
 }
 
+// iOS Safari: системный fullscreen у <video> не поднимает document.fullscreenElement
+let iosVideoFullscreen = false;
 function syncFullscreenIcon() {
-  const fs = !!fsElement();
+  const fs = !!fsElement() || iosVideoFullscreen;
   playerWrapEl.classList.toggle('is-fullscreen', fs);
   if (btnFullscreenEl) {
     const t = fs ? 'Выйти из полноэкранного режима (F)' : 'Полноэкранный режим (F)';
@@ -1006,6 +1185,9 @@ function syncFullscreenIcon() {
 }
 ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange', 'MSFullscreenChange']
   .forEach((evName) => document.addEventListener(evName, syncFullscreenIcon));
+// iOS: трекаем native-fullscreen самого <video>, чтобы иконка переключалась.
+videoEl.addEventListener('webkitbeginfullscreen', () => { iosVideoFullscreen = true; syncFullscreenIcon(); });
+videoEl.addEventListener('webkitendfullscreen', () => { iosVideoFullscreen = false; syncFullscreenIcon(); });
 if (btnFullscreenEl) btnFullscreenEl.addEventListener('click', toggleFullscreen);
 
 /** play/pause: те же hostPlay/hostPause, что и у кнопки (хост/админ). */

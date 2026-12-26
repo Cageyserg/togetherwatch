@@ -42,6 +42,9 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
  *   sockets: Map<socketId, Socket>
  *   admins: Set<socketId>   participants with playback-control rights,
  *                           granted/revoked by the host via 'control:admin'
+ *   queue: Array<{ filename, name, size, mime }>  videos waiting after the
+ *                           current one; 'control:skip' promotes the head
+ *   chat: Array<{ id, name, text, ts }>           room chat messages (capped)
  * }
  */
 const rooms = new Map();
@@ -97,6 +100,8 @@ function createRoom() {
     participants: new Map(),
     sockets: new Map(),
     admins: new Set(),
+    queue: [],
+    chat: [],
   };
   rooms.set(room.id, room);
   return room;
@@ -118,7 +123,9 @@ function roomSnapshot(room) {
     rate: room.rate,
     serverTs: Date.now(),
     hasVideo: !!room.video,
-    video: room.video ? { name: room.video.name, size: room.video.size, mime: room.video.mime } : null,
+    video: room.video ? videoMeta(room.video) : null,
+    queue: room.queue.map(videoMeta),
+    chat: room.chat.slice(),
     host: room.host ? { id: room.host.id, name: room.host.name } : null,
     admins: [...room.admins],
     participants: [...room.participants.values()].map((p) => ({
@@ -146,10 +153,17 @@ function roomInfo(room) {
       isHost: !!(room.host && room.host.id === p.id),
     })),
   };
+  info.queue = room.queue.map(videoMeta);
+  info.chat = room.chat.slice();
   if (room.video) {
-    info.video = { name: room.video.name, size: room.video.size, mime: room.video.mime };
+    info.video = videoMeta(room.video);
   }
   return info;
+}
+
+/** Wire-safe view of a stored video (filename included for cache-busting). */
+function videoMeta(v) {
+  return { filename: v.filename, name: v.name, size: v.size, mime: v.mime };
 }
 
 function videoFilePath(room) {
@@ -169,6 +183,9 @@ function destroyRoom(room) {
     const filePath = videoFilePath(room);
     if (filePath) fs.unlink(filePath, () => {});
   }
+  for (const q of room.queue) {
+    fs.unlink(path.join(UPLOADS_DIR, q.filename), () => {});
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -186,8 +203,9 @@ const upload = multer({
       const roomId = String(req.params.id || '').trim().toUpperCase();
       const ext = path.extname(file.originalname || '').toLowerCase();
       const safeExt = VIDEO_EXT_RE.test(ext) ? ext : '.mp4';
-      // Deterministic name: one video file per room, replaced on re-upload.
-      cb(null, `${roomId}${safeExt}`);
+      // Unique name per upload: the room may hold a queue of videos, so old
+      // files must not be overwritten. Orphans are removed on room destroy.
+      cb(null, `${roomId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${safeExt}`);
     },
   }),
   limits: { fileSize: 4 * 1024 * 1024 * 1024 }, // 4 GiB
@@ -236,23 +254,23 @@ app.post('/api/rooms/:id/video', (req, res) => {
       return res.status(404).json({ error: 'Room not found' });
     }
 
-    // Remove a previously uploaded file for this room.
-    if (room.video) {
-      const old = videoFilePath(room);
-      fs.unlink(old, () => {});
-    }
-
-    room.video = {
+    const meta = {
       filename: req.file.filename,
       name: req.file.originalname,
       size: req.file.size,
       mime: mimeFor(req.file.filename),
     };
-    // Reset playback state for the new video.
-    room.state = 'idle';
-    room.positionMs = 0;
-    room.serverTs = Date.now();
-    room.rate = 1;
+    if (!room.video) {
+      // First video becomes the current one; playback state starts fresh.
+      room.video = meta;
+      room.state = 'idle';
+      room.positionMs = 0;
+      room.serverTs = Date.now();
+      room.rate = 1;
+    } else {
+      // A video is already loaded — join the queue instead of replacing it.
+      room.queue.push(meta);
+    }
     room.updatedAt = Date.now();
 
     // Claim host via hostToken if the room has no host yet.
@@ -277,10 +295,15 @@ app.post('/api/rooms/:id/video', (req, res) => {
     }
 
     const io = req.app.get('io');
-    io.to(room.id).emit('room:event', { type: 'video:ready', video: room.video });
+    if (room.video === meta) {
+      // First video became current: clients load it.
+      io.to(room.id).emit('room:event', { type: 'video:ready', video: room.video });
+    } else {
+      io.to(room.id).emit('room:event', { type: 'queue:added', item: meta });
+    }
     io.to(room.id).emit('room:state', roomSnapshot(room));
 
-    res.json({ ok: true, video: room.video, host: room.host });
+    res.json({ ok: true, video: meta, queued: room.video !== meta, host: room.host });
   });
 });
 
@@ -389,6 +412,7 @@ io.on('connection', (socket) => {
     if (!roomId) return;
     const room = rooms.get(roomId);
     if (!room) return;
+    const gone = room.participants.get(socket.id);
     room.participants.delete(socket.id);
     room.sockets.delete(socket.id);
     room.admins.delete(socket.id);
@@ -399,7 +423,10 @@ io.on('connection', (socket) => {
       return;
     }
 
-    io.to(roomId).emit('room:event', { type: 'leave', participant: { id: socket.id } });
+    io.to(roomId).emit('room:event', {
+      type: 'leave',
+      participant: { id: socket.id, name: gone ? gone.name : 'Гость' },
+    });
 
     // Host left: rights pass to the first remaining participant (by join time).
     if (room.host && room.host.id === socket.id) {
@@ -453,6 +480,8 @@ io.on('connection', (socket) => {
       serverTs: snap.serverTs,
       hasVideo: snap.hasVideo,
       video: snap.video,
+      queue: snap.queue,
+      chat: snap.chat,
       participantId: socket.id,
       isHost,
       host: snap.host,
@@ -471,6 +500,7 @@ io.on('connection', (socket) => {
   function leaveCurrentRoom(sock) {
     const prev = rooms.get(roomId);
     if (!prev) return;
+    const gone = prev.participants.get(sock.id);
     prev.participants.delete(sock.id);
     prev.sockets.delete(sock.id);
     prev.admins.delete(sock.id);
@@ -479,7 +509,10 @@ io.on('connection', (socket) => {
       roomId = null;
       return;
     }
-    io.to(roomId).emit('room:event', { type: 'leave', participant: { id: sock.id } });
+    io.to(roomId).emit('room:event', {
+      type: 'leave',
+      participant: { id: sock.id, name: gone ? gone.name : 'Гость' },
+    });
     if (prev.host && prev.host.id === sock.id) transferToFirstRemaining(prev);
     else io.to(roomId).emit('room:state', roomSnapshot(prev));
   }
@@ -580,6 +613,55 @@ io.on('connection', (socket) => {
     room.updatedAt = Date.now();
     io.to(roomId).emit('room:state', roomSnapshot(room));
   }));
+
+  // Promote the head of the queue to the current video; playback resets.
+  // Host/admin only (same guard as playback controls).
+  socket.on('control:skip', controlGuard((room) => {
+    if (!room.queue.length) {
+      socket.emit('control:denied', { reason: 'queue-empty' });
+      return;
+    }
+    const next = room.queue.shift();
+    if (room.video) fs.unlink(path.join(UPLOADS_DIR, room.video.filename), () => {});
+    room.video = next;
+    room.state = 'idle';
+    room.positionMs = 0;
+    room.serverTs = Date.now();
+    room.rate = 1;
+    room.updatedAt = Date.now();
+    io.to(roomId).emit('room:event', { type: 'video:ready', video: room.video, skipped: true });
+    io.to(roomId).emit('room:state', roomSnapshot(room));
+  }));
+
+  // Remove a video from the queue by filename. Host/admin only.
+  socket.on('control:queue-remove', controlGuard((room, payload) => {
+    const filename = payload && typeof payload.filename === 'string' ? payload.filename : '';
+    const idx = room.queue.findIndex((q) => q.filename === filename);
+    if (idx === -1) {
+      socket.emit('control:denied', { reason: 'queue-item-not-found' });
+      return;
+    }
+    const [removed] = room.queue.splice(idx, 1);
+    fs.unlink(path.join(UPLOADS_DIR, removed.filename), () => {});
+    room.updatedAt = Date.now();
+    io.to(roomId).emit('room:event', { type: 'queue:removed', filename });
+    io.to(roomId).emit('room:state', roomSnapshot(room));
+  }));
+
+  // Room chat: any participant may send; the server is the source of truth.
+  socket.on('chat:message', (payload) => {
+    if (!roomId) return;
+    const room = rooms.get(roomId);
+    if (!room) return;
+    const p = room.participants.get(socket.id);
+    if (!p) return;
+    const text = payload && typeof payload.text === 'string' ? payload.text.trim().slice(0, 500) : '';
+    if (!text) return;
+    const msg = { id: crypto.randomBytes(6).toString('hex'), name: p.name, text, ts: Date.now() };
+    room.chat.push(msg);
+    if (room.chat.length > 200) room.chat.splice(0, room.chat.length - 200);
+    io.to(roomId).emit('chat:message', msg);
+  });
 
   socket.on('sync:request', () => {
     if (!roomId) return;
