@@ -34,8 +34,21 @@
  *   Watchdog: каждые 5 секунд 'sync:request' + локальная коррация расхождения.
  * ===================================================================== */
 
-const SYNC_TOLERANCE_MS = 400;      // порог коррации позиции, мс
-const WATCHDOG_INTERVAL_MS = 5000;  // период запроса синхронизации
+// Все магические числа в одном месте (review-пункт C4): порог коррации,
+// таймауты и лимиты. Именованные константы ниже читают из CONFIG.
+const CONFIG = {
+  syncToleranceMs: 400,       // порог коррации позиции видео, мс
+  watchdogIntervalMs: 5000,   // период 'sync:request'
+  controlThrottleMs: 180,     // троттлинг оптимистичных control-эмитов
+  joinTimeoutMs: 9000,        // сколько ждём 'room:joined' в лобби
+  autoConnectTimeoutMs: 8000, // сколько ждём ответ сервера при ?room=CODE
+  overlayHideMs: 2500,        // автоскрытие оверлея плеера без движения мыши
+  chatHistoryCap: 200,        // клиентский лимит истории чата (зеркалит сервер)
+  toastMax: 4,                // максимум одновременных тостов
+};
+
+const SYNC_TOLERANCE_MS = CONFIG.syncToleranceMs;       // порог коррации позиции, мс
+const WATCHDOG_INTERVAL_MS = CONFIG.watchdogIntervalMs; // период запроса синхронизации
 // Полноэкранный режим: поддерживается ли браузером на уровне документа.
 // iOS Safari: document.fullscreen недоступен — там fallback на video.webkitEnterFullscreen.
 const FS_SUPPORTED = !!(document.documentElement.requestFullscreen ||
@@ -83,7 +96,6 @@ const btnCreate = $('btn-create');
 const btnJoin = $('btn-join');
 
 const roomCodeEl = $('room-code');
-const roomCodeSideEl = $('room-code-side');
 const connStatusEl = $('conn-status');
 const uploadPanelEl = $('upload-panel');
 const waitingVideoEl = $('waiting-video');
@@ -101,7 +113,8 @@ const seekWrapEl = $('seek-wrap');
 const seekTooltipEl = $('seek-tooltip');
 const hostLabelEl = $('host-label');
 const videoFileEl = $('video-file');
-const btnUpload = $('btn-upload');
+const fileBtnEl = $('file-btn');
+const bufferingEl = $('buffering');
 const fileBtnTextEl = $('file-btn-text');
 const fileChipEl = $('file-chip');
 const btnFullscreenEl = $('btn-fullscreen');
@@ -132,13 +145,12 @@ function fmtSize(bytes) {
   return `${n} Б`;
 }
 
-/** Сброс кастомного файлового пикера: input очищен, чип скрыт, кнопка «Выбрать видео…» disabled. */
+/** Сброс зоны загрузки: input очищен, чип скрыт, подпись восстановлена. */
 function resetFilePicker() {
   videoFileEl.value = '';
   fileChipEl.hidden = true;
   fileChipEl.textContent = '';
-  fileBtnTextEl.textContent = 'Выбрать видео…';
-  btnUpload.disabled = true;
+  fileBtnTextEl.textContent = 'Перетащите видео сюда или нажмите, чтобы выбрать';
 }
 
 function showLobbyError(msg) {
@@ -270,7 +282,7 @@ function applySnapshotToPlayer(snap) {
  * (trailing), оптимистичный UI при этом мгновенный. Серверный 'room:state' —
  * источник истины и уточняет позицию.
  */
-const CONTROL_THROTTLE_MS = 180;
+const CONTROL_THROTTLE_MS = CONFIG.controlThrottleMs;
 const controlTimers = new Map();
 
 function hostAction(event, payload, optimisticSnap) {
@@ -399,7 +411,22 @@ function renderHostLabel() {
   }
 }
 
+// C2: подпись состояния списка участников — перерисовываем только при изменении,
+// иначе каждый снапшот ломает hover/focus внутри списка (review-пункт C2).
+let lastParticipantsSig = null;
+function participantsSignature() {
+  return JSON.stringify({
+    ps: S.participants.map((p) => [p.id, p.name]),
+    host: S.host && S.host.id,
+    me: S.participantId,
+    admins: S.admins,
+  });
+}
+
 function renderParticipants() {
+  const sig = participantsSignature();
+  if (sig === lastParticipantsSig) return;
+  lastParticipantsSig = sig;
   participantListEl.innerHTML = '';
   participantsCountEl.textContent = S.participants.length ? `(${S.participants.length})` : '';
 
@@ -474,13 +501,27 @@ function canManageQueue() {
   return S.isHost || S.admins.includes(S.participantId);
 }
 
+// C2: подпись очереди — аналогично участникам, перерисовка только при изменении.
+let lastQueueSig = null;
+function queueSignature() {
+  return JSON.stringify({
+    q: S.queue.map((it) => [it.filename, it.name, it.size]),
+    manage: canManageQueue(),
+  });
+}
+
 function renderQueue() {
+  const sig = queueSignature();
+  if (sig === lastQueueSig) return;
+  lastQueueSig = sig;
   queueCountEl.textContent = S.queue.length ? `(${S.queue.length})` : '';
   // Карточка очереди видна хосту/админу ВСЕГДА (иначе непонятно, куда встают новые
   // видео), и всем — как только в очереди что-то есть.
   queueCardEl.hidden = S.queue.length === 0 && !canManageQueue();
   queueListEl.innerHTML = '';
-  btnQueueSkipEl.hidden = !canManageQueue();
+  // Кнопку «Пропустить» показываем только управляющим И когда очередь не пуста
+  // (review-пункт V4: раньше она висела пустой кнопкой без единого ролика).
+  btnQueueSkipEl.hidden = !canManageQueue() || S.queue.length === 0;
   if (S.queue.length === 0) {
     const empty = document.createElement('li');
     empty.className = 'queue-empty muted';
@@ -531,7 +572,9 @@ function fmtChatTime(ts) {
 function appendChatMessage(msg) {
   const div = document.createElement('div');
   div.className = 'chat-msg';
-  if (msg.name && msg.name === S.name) div.classList.add('me');
+  // Свое сообщение помечаем по participantId, а не по имени: имена могут
+  // совпадать у разных участников (review-пункт C3). Сервер кладёт from: p.id.
+  if (msg.from && msg.from === S.participantId) div.classList.add('me');
 
   const head = document.createElement('div');
   head.className = 'c-head';
@@ -578,7 +621,7 @@ function showToast(text, kind) {
   t.className = 'toast' + (kind ? ` ${kind}` : '');
   t.textContent = text;
   toastsEl.appendChild(t);
-  while (toastsEl.children.length > 4) toastsEl.removeChild(toastsEl.firstChild);
+  while (toastsEl.children.length > CONFIG.toastMax) toastsEl.removeChild(toastsEl.firstChild);
   setTimeout(() => {
     t.classList.add('leaving');
     setTimeout(() => t.remove(), 400);
@@ -617,13 +660,13 @@ function setHasVideo(hasVideo, videoInfo) {
   renderHostLabel();
 }
 
-/** Загрузка видео создателем комнаты: POST /api/rooms/:id/video (file + hostToken), прогресс через XHR. */
-function uploadVideo(file, onDone) {
+/** Загрузка видео создателем комнаты: POST /api/rooms/:id/video (file + hostToken), прогресс через XHR.
+ *  onDone — успех (очередь файлов пойдёт дальше), onFail — ошибка (очередь прерывается). */
+function uploadVideo(file, onDone, onFail) {
   const fd = new FormData();
   fd.append('file', file);
   fd.append('hostToken', S.hostToken);
 
-  btnUpload.disabled = true;
   uploadProgressEl.hidden = false;
   uploadProgressEl.value = 0;
   uploadStatusEl.textContent = 'Загрузка…';
@@ -638,7 +681,6 @@ function uploadVideo(file, onDone) {
     }
   };
   xhr.onload = () => {
-    btnUpload.disabled = false;
     if (xhr.status >= 200 && xhr.status < 300) {
       let queued = false;
       try { queued = !!(JSON.parse(xhr.responseText) || {}).queued; } catch {}
@@ -652,12 +694,13 @@ function uploadVideo(file, onDone) {
       try { msg = (JSON.parse(xhr.responseText).error) || msg; } catch {}
       uploadStatusEl.textContent = msg;
       showRoomError(msg);
+      if (onFail) onFail();
     }
   };
   xhr.onerror = () => {
-    btnUpload.disabled = false;
     uploadStatusEl.textContent = 'Сетевая ошибка при загрузке.';
     showRoomError('Сетевая ошибка при загрузке видео.');
+    if (onFail) onFail();
   };
   xhr.send(fd);
 }
@@ -669,7 +712,7 @@ function uploadVideo(file, onDone) {
 // t14: страховка от stuck-состояния лобби. Если 'room:joined' не пришёл за
 // JOIN_TIMEOUT_MS (сокет не-connectился, сервер молчит), возвращаемся в лобби
 // с понятной ошибкой и разблокированными кнопками — повторить попытку можно.
-const JOIN_TIMEOUT_MS = 9000;
+const JOIN_TIMEOUT_MS = CONFIG.joinTimeoutMs;
 let joinWatchdogTimer = null;
 
 function stopJoinWatchdog() {
@@ -770,7 +813,7 @@ function connectSocket(roomId, name) {
   socket.on('chat:message', (msg) => {
     if (!msg || typeof msg.text !== 'string') return;
     S.chat.push(msg);
-    if (S.chat.length > 200) S.chat.splice(0, S.chat.length - 200);
+    if (S.chat.length > CONFIG.chatHistoryCap) S.chat.splice(0, S.chat.length - CONFIG.chatHistoryCap);
     appendChatMessage(msg);
   });
 
@@ -885,7 +928,6 @@ function showRoomScreen() {
   lobbyEl.hidden = true;
   roomEl.hidden = false;
   roomCodeEl.textContent = S.roomId;
-  roomCodeSideEl.textContent = S.roomId;
   history.replaceState(null, '', `/?room=${encodeURIComponent(S.roomId)}`);
   renderControls();
   renderParticipants();
@@ -992,7 +1034,6 @@ joinCodeEl.addEventListener('input', () => {
 });
 
 $('btn-copy').addEventListener('click', copyLink);
-$('btn-copy-side').addEventListener('click', copyLink);
 btnLeaveRoomEl.addEventListener('click', leaveRoom);
 
 // Контролы плеера: работают у хоста и админов (проверка и в renderControls, и здесь)
@@ -1050,7 +1091,7 @@ volumeSliderEl.addEventListener('input', () => {
 
 // ---------------------- Overlay-плеер: автоскрытие, клавиатура, fullscreen ----------------------
 
-const OVERLAY_HIDE_MS = 2500;   // пауза без движения мыши, пока видео играет
+const OVERLAY_HIDE_MS = CONFIG.overlayHideMs; // пауза без движения мыши, пока видео играет
 let overlayHideTimer = null;
 
 function isEditableTarget(el) {
@@ -1258,13 +1299,13 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-videoFileEl.addEventListener('change', () => {
-  // Кастомная кнопка: чип под кнопкой показывает выбранные файлы (можно несколько).
-  const files = videoFileEl.files && videoFileEl.files.length
-    ? Array.prototype.slice.call(videoFileEl.files)
-    : [];
+// Единая точка входа загрузки (review-пункт V5): клик по зоне ИЛИ перетаскивание.
+// Чип показывает файлы, загрузка стартует сразу — отдельной кнопки больше нет.
+function handleVideoFiles(fileList) {
+  const files = fileList && fileList.length ? Array.prototype.slice.call(fileList) : [];
   if (!files.length) { resetFilePicker(); return; }
-  fileBtnTextEl.textContent = 'Другое видео…';
+  if (!S.hostToken) return; // зона загрузки видна только создателю комнаты
+  fileBtnTextEl.textContent = 'Загрузка…';
   if (files.length === 1) {
     fileChipEl.textContent = `🎬 ${files[0].name} · ${fmtSize(files[0].size)}`;
   } else {
@@ -1272,26 +1313,36 @@ videoFileEl.addEventListener('change', () => {
     fileChipEl.textContent = `🎬 Файлов выбрано: ${files.length} · ${fmtSize(total)}`;
   }
   fileChipEl.hidden = false;
-  btnUpload.disabled = false;
+  uploadFiles(files);
+}
+
+videoFileEl.addEventListener('change', () => handleVideoFiles(videoFileEl.files));
+
+// Drag & drop поверх зоны: файлы перетащили на зону — загружаем те же.
+['dragenter', 'dragover'].forEach((ev) => {
+  fileBtnEl.addEventListener(ev, (e) => { e.preventDefault(); fileBtnEl.classList.add('drop-active'); });
 });
-btnUpload.addEventListener('click', () => {
-  const files = videoFileEl.files && videoFileEl.files.length
-    ? Array.prototype.slice.call(videoFileEl.files)
-    : [];
-  if (!files.length || !S.hostToken) return;
-  uploadFiles(files, 0);
+['dragleave', 'drop'].forEach((ev) => {
+  fileBtnEl.addEventListener(ev, (e) => { e.preventDefault(); fileBtnEl.classList.remove('drop-active'); });
+});
+fileBtnEl.addEventListener('drop', (e) => {
+  const dt = e.dataTransfer;
+  if (!dt || !dt.files || !dt.files.length) return;
+  handleVideoFiles(dt.files);
 });
 
 // Последовательная загрузка нескольких файлов: следующий стартует после ответа
-// на предыдущий (параллельные POST переполняют буфер сервера).
-function uploadFiles(files, i) {
-  if (i >= files.length) {
-    uploadStatusEl.textContent = `Загружено файлов: ${files.length}. Очередь выстроена по алфавиту.`;
-    resetFilePicker();
-    S.socket && S.socket.emit('sync:request');
-    return;
+// на предыдущий (параллельные POST переполняют буфер сервера). Ошибка одного
+// файла прерывает очередь — статус уже показан в uploadStatusEl (review-пункт C5).
+async function uploadFiles(files) {
+  for (const file of files) {
+    const ok = await new Promise((resolve) =>
+      uploadVideo(file, () => resolve(true), () => resolve(false)));
+    if (!ok) return;
   }
-  uploadVideo(files[i], () => uploadFiles(files, i + 1));
+  uploadStatusEl.textContent = `Загружено файлов: ${files.length}. Очередь выстроена по алфавиту.`;
+  resetFilePicker();
+  S.socket && S.socket.emit('sync:request');
 }
 
 // ---------------------- События плеера ----------------------
@@ -1314,8 +1365,23 @@ function updateTimeLabel() {
   }
 }
 
+// Буферизация (review-пункт V3): спиннер поверх плеера, пока ждём данные.
+videoEl.addEventListener('waiting', () => { bufferingEl.hidden = false; });
+videoEl.addEventListener('playing', () => { bufferingEl.hidden = true; });
+videoEl.addEventListener('canplay', () => { bufferingEl.hidden = true; });
+
+// Ошибки видео (review-пункт V3): сообщение по коду MediaError вместо одной фразы.
 videoEl.addEventListener('error', () => {
-  if (S.hasVideo) showRoomError('Не удалось загрузить видеофайл.');
+  bufferingEl.hidden = true;
+  if (!S.hasVideo) return;
+  const code = videoEl.error ? videoEl.error.code : 0;
+  const hint = {
+    1: 'Воспроизведение прервано.',
+    2: 'Сетевая ошибка при загрузке видео.',
+    3: 'Кодек не поддерживается или файл повреждён.',
+    4: 'Формат видео не поддерживается браузером.',
+  }[code] || 'Не удалось загрузить видеофайл.';
+  showRoomError(hint);
 });
 
 // =====================================================================
@@ -1337,7 +1403,6 @@ videoEl.addEventListener('error', () => {
     S.autoConnecting = true;
     S.roomId = room;
     roomCodeEl.textContent = room;
-    roomCodeSideEl.textContent = room;
     connStatusEl.textContent = 'Подключение…';
     connStatusEl.className = 'connecting';
     lobbyEl.hidden = true;

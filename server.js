@@ -22,6 +22,14 @@ const ROOT = __dirname;
 const UPLOADS_DIR = path.join(ROOT, 'uploads');
 const PUBLIC_DIR = path.join(ROOT, 'public');
 
+// Grace period before an empty room (and its video files) is deleted. Gives
+// the host a chance to reload the page or rejoin by code without losing the
+// room. Env override exists so tests can shorten it.
+const ROOM_GRACE_MS = Number(process.env.ROOM_GRACE_MS) || 45_000;
+
+// Total video bytes kept across all rooms (in-memory toy server, no DB).
+const MAX_TOTAL_VIDEO_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
+
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 /* ------------------------------------------------------------------ */
@@ -29,7 +37,7 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 /* ------------------------------------------------------------------ */
 /**
  * room = {
- *   id: string            ~6-char code
+ *   id: string            8-char code
  *   hostToken: string     secret returned at room creation; used to claim host
  *   host: { id, name } | null
  *   video: { filename, name, size, mime } | null
@@ -44,7 +52,9 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
  *                           granted/revoked by the host via 'control:admin'
  *   queue: Array<{ filename, name, size, mime }>  videos waiting after the
  *                           current one; 'control:skip' promotes the head
- *   chat: Array<{ id, name, text, ts }>           room chat messages (capped)
+ *   chat: Array<{ id, from, name, text, ts }>    room chat messages (capped)
+ *   graceTimer: Timeout | null  pending auto-delete after last participant
+ *                              left; cancelled when someone rejoins
  * }
  */
 const rooms = new Map();
@@ -80,10 +90,29 @@ function mimeFor(filename) {
 function makeRoomId() {
   for (;;) {
     let id = '';
-    const bytes = crypto.randomBytes(6);
-    for (let i = 0; i < 6; i++) id += ROOM_CODE_CHARS[bytes[i] % ROOM_CODE_CHARS.length];
+    // 8 chars over a 31-symbol alphabet ≈ 8.5e11 codes: brute-force guessing
+    // of a live room code is no longer practical (was 6 chars ≈ 8.9e8).
+    const bytes = crypto.randomBytes(8);
+    for (let i = 0; i < 8; i++) id += ROOM_CODE_CHARS[bytes[i] % ROOM_CODE_CHARS.length];
     if (!rooms.has(id)) return id;
   }
+}
+
+/** Constant-time secret comparison (hostToken); false on length mismatch. */
+function tokensEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+}
+
+/** Sum of video bytes stored across all rooms (current videos + queues). */
+function totalStoredBytes() {
+  let total = 0;
+  for (const room of rooms.values()) {
+    if (room.video) total += room.video.size || 0;
+    for (const q of room.queue) total += q.size || 0;
+  }
+  return total;
 }
 
 function createRoom() {
@@ -102,6 +131,7 @@ function createRoom() {
     admins: new Set(),
     queue: [],
     chat: [],
+    graceTimer: null,
   };
   rooms.set(room.id, room);
   return room;
@@ -171,14 +201,16 @@ function videoFilePath(room) {
 }
 
 /**
- * Remove a room completely once its last participant left: drop the Map
- * entry and unlink its video file from disk. Synchronous removal — Node is
- * single-threaded, so no other request can observe the room between the
- * emptiness check and the deletion; a rejoin by the old code afterwards
- * simply gets 'Room not found'.
+ * Remove a room completely: drop the Map entry and unlink its video files
+ * from disk. Called after ROOM_GRACE_MS of emptiness (scheduleRoomDestroy) —
+ * the delay lets a page reload or a quick rejoin by code reuse the room.
  */
 function destroyRoom(room) {
   rooms.delete(room.id);
+  if (room.graceTimer) {
+    clearTimeout(room.graceTimer);
+    room.graceTimer = null;
+  }
   if (room.video) {
     const filePath = videoFilePath(room);
     if (filePath) fs.unlink(filePath, () => {});
@@ -188,13 +220,84 @@ function destroyRoom(room) {
   }
 }
 
+/** Delay auto-delete of an empty room; a join cancels it (see 'room:join'). */
+function scheduleRoomDestroy(room) {
+  if (room.graceTimer) clearTimeout(room.graceTimer);
+  room.graceTimer = setTimeout(() => {
+    room.graceTimer = null;
+    // Only destroy if still empty (a rejoin may have refilled it).
+    if (room.participants.size === 0) destroyRoom(room);
+  }, ROOM_GRACE_MS);
+}
+
 /* ------------------------------------------------------------------ */
 /* HTTP app                                                           */
 /* ------------------------------------------------------------------ */
 const app = express();
 
+// Security headers for every response (HTML, API, video).
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self'; style-src 'self'; " +
+    "img-src 'self' data: blob:; media-src 'self' blob:; " +
+    "connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'"
+  );
+  next();
+});
+
 app.use(express.json());
-app.use('/', express.static(PUBLIC_DIR));
+app.use('/', express.static(PUBLIC_DIR, {
+  maxAge: '1h',
+  etag: true,
+  setHeaders: (res, filePath) => {
+    // HTML must revalidate so deploys reach clients immediately.
+    if (filePath.endsWith('index.html')) res.setHeader('Cache-Control', 'no-cache');
+  },
+}));
+
+/* ------------------------------------------------------------------ */
+/* Rate limiting (in-memory, per IP; single-process toy server)        */
+/* ------------------------------------------------------------------ */
+const rateBuckets = new Map(); // key → { count, resetAt }
+const RATE_CLEANUP_MS = 60_000;
+
+function rateLimited(key, maxPerMinute) {
+  const now = Date.now();
+  let bucket = rateBuckets.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    bucket = { count: 0, resetAt: now + RATE_CLEANUP_MS };
+    rateBuckets.set(key, bucket);
+  }
+  bucket.count += 1;
+  return bucket.count > maxPerMinute;
+}
+
+function clientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  return String(Array.isArray(fwd) ? fwd[0] : (fwd || req.socket.remoteAddress || 'unknown')).split(',')[0].trim();
+}
+
+/** Express middleware: reject with 429 when the per-IP budget is exhausted. */
+function rateLimit(maxPerMinute) {
+  return (req, res, next) => {
+    if (rateLimited(`http:${clientIp(req)}`, maxPerMinute)) {
+      return res.status(429).json({ error: 'Too many requests; slow down.' });
+    }
+    next();
+  };
+}
+
+const cleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [key, bucket] of rateBuckets) {
+    if (bucket.resetAt <= now) rateBuckets.delete(key);
+  }
+}, RATE_CLEANUP_MS);
+cleanupTimer.unref(); // never keeps the process alive on its own
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -219,7 +322,7 @@ const upload = multer({
 });
 
 // Create a room.
-app.post('/api/rooms', (req, res) => {
+app.post('/api/rooms', rateLimit(10), (req, res) => {
   const room = createRoom();
   res.json({
     roomId: room.id,
@@ -236,19 +339,32 @@ app.get('/api/rooms/:id', (req, res) => {
 });
 
 // Upload a video (multipart field "file", plus hostToken to claim host).
-app.post('/api/rooms/:id/video', (req, res) => {
+app.post('/api/rooms/:id/video', rateLimit(10), (req, res) => {
   const room = findRoom(req.params.id);
   if (!room) return res.status(404).json({ error: 'Room not found' });
 
+  // Disk quota guard: reject before multer writes anything to disk.
+  const incomingSize = Number(req.headers['content-length']) || 0;
+  if (incomingSize && totalStoredBytes() + incomingSize > MAX_TOTAL_VIDEO_BYTES) {
+    return res.status(503).json({ error: 'Server storage limit reached; try again later.' });
+  }
+
   upload.single('file')(req, res, (err) => {
     if (err) {
-      const status = /video files/i.test(err.message) ? 415 : 400;
-      return res.status(status).json({ error: err.message });
+      // Multer signals an oversized file with code LIMIT_FILE_SIZE.
+      const status = err.code === 'LIMIT_FILE_SIZE' ? 413
+        : /video files/i.test(err.message || '') ? 415
+          : 400;
+      const message = err.code === 'LIMIT_FILE_SIZE'
+        ? 'File too large (max 4 GiB per file).'
+        : (err.message || 'Bad request');
+      return res.status(status).json({ error: message });
     }
     if (!req.file) return res.status(400).json({ error: 'No file uploaded (field: file)' });
 
     // The room may have been deleted while the file was in flight (last
-    // participant left) — drop the orphaned file instead of resurrecting data.
+    // participant left, grace period elapsed) — drop the orphaned file
+    // instead of resurrecting data.
     if (!rooms.has(room.id)) {
       fs.unlink(req.file.path, () => {});
       return res.status(404).json({ error: 'Room not found' });
@@ -280,7 +396,7 @@ app.post('/api/rooms/:id/video', (req, res) => {
     // name sent along), otherwise mark a pending host that is promoted when the
     // uploader joins via socket with the same hostToken (see 'room:join').
     const hostToken = req.body && req.body.hostToken;
-    if (!room.host && hostToken && hostToken === room.hostToken) {
+    if (!room.host && tokensEqual(hostToken, room.hostToken)) {
       const body = req.body || {};
       let target = null;
       if (body.participantId && room.participants.has(body.participantId)) {
@@ -372,18 +488,49 @@ app.get('/v/:roomId', (req, res) => {
   });
 });
 
-// API error handler (multer errors that escaped the handler, etc.).
+// API error handler (multer errors that escaped the handler, JSON parse
+// errors from express.json(), etc.). Always answers in JSON.
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
-  res.status(400).json({ error: err.message || 'Bad request' });
+  const status = err.code === 'LIMIT_FILE_SIZE' ? 413
+    : err.status === 400 || err.type === 'entity.parse.failed' ? 400
+      : 500;
+  const message = err.type === 'entity.parse.failed'
+    ? 'Invalid JSON body.'
+    : (err.message || 'Internal server error');
+  res.status(status).json({ error: message });
 });
 
 /* ------------------------------------------------------------------ */
 /* Socket.io protocol                                                 */
 /* ------------------------------------------------------------------ */
 const server = http.createServer(app);
-const io = new Server(server);
+const io = new Server(server, {
+  // Same-origin check for browser handshakes. Node clients (tests, scripts)
+  // send no Origin header and are accepted; browsers must match our Host.
+  allowRequest: (req, callback) => {
+    const origin = req.headers.origin;
+    if (!origin) return callback(null, true);
+    try {
+      return callback(null, new URL(origin).host === req.headers.host);
+    } catch {
+      return callback(null, false);
+    }
+  },
+});
 app.set('io', io);
+
+// Socket join rate limit (per IP): a flood of connections is as abusive as a
+// flood of HTTP requests. Node test clients share one IP but stay well under.
+io.use((socket, next) => {
+  const ip = String(
+    socket.handshake.headers['x-forwarded-for'] || socket.handshake.address || 'unknown'
+  ).split(',')[0].trim();
+  if (rateLimited(`socket:${ip}`, 60)) {
+    return next(new Error('Too many connections; slow down.'));
+  }
+  next();
+});
 
 /** Participants sorted by join time (deterministic order for host handover). */
 function participantsByJoinTime(room) {
@@ -419,9 +566,10 @@ io.on('connection', (socket) => {
     room.sockets.delete(socket.id);
     room.admins.delete(socket.id);
 
-    // Last participant gone → delete the room (and its video file) entirely.
+    // Last participant gone → schedule deletion after the grace period so a
+    // reload/rejoin by code can reuse the room (see scheduleRoomDestroy).
     if (room.participants.size === 0) {
-      destroyRoom(room);
+      scheduleRoomDestroy(room);
       return;
     }
 
@@ -459,11 +607,18 @@ io.on('connection', (socket) => {
     room.participants.set(socket.id, participant);
     room.sockets.set(socket.id, socket);
 
+    // A rejoin cancels a pending auto-delete (grace period) — the room and
+    // its video are still here.
+    if (room.graceTimer) {
+      clearTimeout(room.graceTimer);
+      room.graceTimer = null;
+    }
+
     // Promote the uploader to host when they join with the room's hostToken
     // (host is pending as {id:'uploader'} until then, or the room has no host).
     const joinToken = payload && typeof payload.hostToken === 'string' ? payload.hostToken : null;
     if (
-      joinToken && joinToken === room.hostToken &&
+      tokensEqual(joinToken, room.hostToken) &&
       (!room.host || room.host.id === 'uploader')
     ) {
       room.host = { id: participant.id, name: participant.name };
@@ -507,7 +662,7 @@ io.on('connection', (socket) => {
     prev.sockets.delete(sock.id);
     prev.admins.delete(sock.id);
     if (prev.participants.size === 0) {
-      destroyRoom(prev);
+      scheduleRoomDestroy(prev);
       roomId = null;
       return;
     }
@@ -659,7 +814,9 @@ io.on('connection', (socket) => {
     if (!p) return;
     const text = payload && typeof payload.text === 'string' ? payload.text.trim().slice(0, 500) : '';
     if (!text) return;
-    const msg = { id: crypto.randomBytes(6).toString('hex'), name: p.name, text, ts: Date.now() };
+    // 'from' carries the participant id so clients can mark their own messages
+    // without comparing display names (names can collide or change).
+    const msg = { id: crypto.randomBytes(6).toString('hex'), from: p.id, name: p.name, text, ts: Date.now() };
     room.chat.push(msg);
     if (room.chat.length > 200) room.chat.splice(0, room.chat.length - 200);
     io.to(roomId).emit('chat:message', msg);

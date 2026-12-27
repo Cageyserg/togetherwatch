@@ -6,8 +6,9 @@
  *   3. HTTP Range serving (206 Partial Content)
  *   4. socket.io protocol: join, host model, control events, transfer,
  *      host-leave handover, late-join position math
- *   5. auto-deletion: room + video file removed when the last participant
- *      leaves; rejoin by the old code → 'Room not found'
+ *   5. auto-deletion with grace period: room survives briefly after the last
+ *      participant leaves (rejoin by code reuses it), then room + video file
+ *      are removed and rejoin → 'Room not found'
  */
 'use strict';
 
@@ -19,6 +20,8 @@ const { io: ioc } = require('socket.io-client');
 
 const PORT = 3400 + Math.floor(Math.random() * 500);
 const BASE = `http://127.0.0.1:${PORT}`;
+// Short grace period so the auto-delete assertions stay fast in tests.
+const GRACE_MS = 400;
 
 let passed = 0;
 function ok(name) {
@@ -68,7 +71,7 @@ function once(socket, event, timeoutMs = 5000) {
 
 async function main() {
   const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, PORT: String(PORT) },
+    env: { ...process.env, PORT: String(PORT), ROOM_GRACE_MS: String(GRACE_MS) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
@@ -89,7 +92,7 @@ async function main() {
       const res = await fetch(`${BASE}/api/rooms`, { method: 'POST' });
       assert.strictEqual(res.status, 200);
       const body = await res.json();
-      assert.ok(/^[A-Z2-9]{6}$/.test(body.roomId), `roomId format (uppercase): ${body.roomId}`);
+      assert.ok(/^[A-Z2-9]{8}$/.test(body.roomId), `roomId format (uppercase, 8 chars): ${body.roomId}`);
       assert.ok(body.hostToken && body.hostToken.length >= 16, 'hostToken present');
       assert.ok(body.joinUrl.includes(body.roomId), 'joinUrl contains roomId');
       roomId = body.roomId;
@@ -115,7 +118,7 @@ async function main() {
     });
 
     await step('GET /api/rooms/:id — unknown room → 404', async () => {
-      const res = await fetch(`${BASE}/api/rooms/zzzzzz`);
+      const res = await fetch(`${BASE}/api/rooms/zzzzzzzz`);
       assert.strictEqual(res.status, 404);
     });
 
@@ -496,7 +499,7 @@ async function main() {
       assert.strictEqual((await deniedP).reason, 'queue-item-not-found');
     });
 
-    await step('last participant leaves → room deleted (GET 404, join denied, video file gone)', async () => {
+    await step('last participant leaves → grace period, rejoin reuses room, then deleted', async () => {
       // A separate room with its own video.
       const created = await (await fetch(`${BASE}/api/rooms`, { method: 'POST' })).json();
       const rid = created.roomId;
@@ -515,12 +518,24 @@ async function main() {
       guest.emit('room:join', { roomId: rid, name: 'Гость' });
       await joinedP;
 
-      // The only participant disconnects → the room must disappear entirely.
+      // The only participant disconnects → deletion is DELAYED by the grace
+      // period: the room must still answer while the timer is pending.
       guest.disconnect();
-      await sleep(300);
+      await sleep(150);
+      const during = await fetch(`${BASE}/api/rooms/${rid}`);
+      assert.strictEqual(during.status, 200, 'room survives during grace period');
 
+      // Rejoining within the grace period reuses the room (timer cancelled).
+      const returnee = await connect();
+      const rejoinedP = once(returnee, 'room:joined');
+      returnee.emit('room:join', { roomId: rid, name: 'Возврат' });
+      await rejoinedP;
+      returnee.disconnect();
+
+      // Grace elapsed since the last disconnect → room and file are gone.
+      await sleep(GRACE_MS + 350);
       const res = await fetch(`${BASE}/api/rooms/${rid}`);
-      assert.strictEqual(res.status, 404, 'room gone from HTTP API');
+      assert.strictEqual(res.status, 404, 'room gone after grace period');
       assert.ok(!fs.existsSync(filePath), 'video file removed from disk');
 
       // Rejoining by the old code must fail with 'Room not found'.
@@ -533,12 +548,12 @@ async function main() {
       rejoiner.disconnect();
     });
 
-    await step('host alone leaves → room deleted too', async () => {
+    await step('host alone leaves → room deleted after grace too', async () => {
       // Алиса is the last participant of the main room.
       host.disconnect();
-      await sleep(300);
+      await sleep(GRACE_MS + 350);
       const res = await fetch(`${BASE}/api/rooms/${roomId}`);
-      assert.strictEqual(res.status, 404, 'main room gone after host disconnect');
+      assert.strictEqual(res.status, 404, 'main room gone after host disconnect + grace');
       const leftover = fs.readdirSync(uploadsDir).filter((f) => f.startsWith(`${roomId}-`));
       assert.strictEqual(leftover.length, 0, 'main room video file removed from disk');
     });

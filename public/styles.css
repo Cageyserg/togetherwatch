@@ -8,7 +8,7 @@
   --bg-input: #262a37;
   --border: #323848;
   --text: #e8eaf0;
-  --text-muted: #9aa1b5;
+  --text-muted: #aab2c7; /* V9: выше контраст на тёмном фоне */
   --accent: #5b8cff;
   --accent-hover: #7aa2ff;
   --danger: #ff6b6b;
@@ -251,8 +251,10 @@ button {
   transition: background .18s, border-color .18s, box-shadow .18s, transform .12s;
 }
 
-/* Блик, пробегающий по кнопке при hover/focus */
-button::after {
+/* Блик, пробегающий по кнопке при hover/focus.
+   Единая копия для button и .file-btn (label) — раньше дублировалась (review-пункт S). */
+button::after,
+.file-btn::after {
   content: '';
   position: absolute;
   top: 0;
@@ -266,7 +268,9 @@ button::after {
 }
 
 button:hover:not(:disabled)::after,
-button:focus-visible::after { left: 160%; }
+button:focus-visible::after,
+.file-btn:hover::after,
+.file-btn:focus-within::after { left: 160%; }
 
 button:hover:not(:disabled) {
   background: #2f3444;
@@ -362,7 +366,8 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .06); }
   display: flex;
   gap: 1.25rem;
   padding: 1.25rem;
-  align-items: flex-start;
+  /* V1: колонки растягиваются на всю высоту — чат занимает всё освобождённое место */
+  align-items: stretch;
   flex: 1;
 }
 
@@ -370,7 +375,7 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .06); }
   flex: 1; min-width: 0;
   /* grid: плеер-колонка забирает остаток, чат — своя колонка рядом (m01246) */
   display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px);
-  gap: 1.25rem; align-items: start;
+  gap: 1.25rem; align-items: stretch;
 }
 /* Колонка плеера: ширина по контенту, остаток места занимает чат (m01246) */
 .player-col {
@@ -561,7 +566,6 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .06); }
 .player-wrap:-webkit-full-screen { border-radius: 0; }
 
 #host-label { margin: .6rem 0 0; font-size: .9rem; }
-.hotkeys-hint { font-size: .78rem; margin: .35rem 0 0; }
 
 /* ---------- Загрузка ---------- */
 
@@ -631,8 +635,7 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .06); }
   50%      { transform: scaleY(1); }
 }
 
-.upload-row { display: flex; align-items: center; gap: .75rem; margin-top: .75rem; }
-progress { flex: 1; height: .6rem; accent-color: var(--accent); }
+progress { width: 100%; height: .6rem; accent-color: var(--accent); }
 /* Кастомная кнопка выбора файла: сам input скрыт (sr-only), стилизован <label> */
 input[type="file"].sr-only-file {
   position: absolute;
@@ -668,21 +671,19 @@ input[type="file"].sr-only-file {
 
 .file-btn .file-ico { font-size: 1.05rem; line-height: 1; }
 
-/* Блик по кнопке файла (копия shine у button::after) */
-.file-btn::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: -160%;
-  width: 55%;
-  height: 100%;
-  background: linear-gradient(105deg, transparent, rgba(255, 255, 255, .16), transparent);
-  transform: skewX(-20deg);
-  transition: left .5s ease;
-  pointer-events: none;
+/* Зона загрузки (review-пункт V5): кликабельна на всю ширину, при перетаскивании
+   файлов подсвечивается акцентом (.drop-active вешает app.js). */
+.file-btn.drop-zone {
+  display: flex;
+  width: 100%;
+  justify-content: center;
+  padding: .85rem 1.1rem;
 }
-
-.file-btn:hover::after, .file-btn:focus-within::after { left: 160%; }
+.file-btn.drop-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(91, 140, 255, .35), 0 6px 26px rgba(91, 140, 255, .5);
+  transform: scale(1.01);
+}
 
 .file-btn:hover {
   background: linear-gradient(135deg, #6f9bff 0%, #8c70ff 100%);
@@ -822,12 +823,13 @@ input[type="file"].sr-only-file {
 .room-main .chat-card { min-width: 0; }
 
 .chat-log {
+  /* V1: чат растягивается на высоту колонки вместо фиксированного max-height */
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: .5rem;
-  max-height: 420px;
   padding-right: .2rem;
 }
 
@@ -892,14 +894,46 @@ input[type="file"].sr-only-file {
   to   { opacity: 1; transform: translateY(0); }
 }
 
-/* ---------- Подвал комнаты: кнопка «на главную» ---------- */
+/* Шапка комнаты: статус подключения и выход рядом (review-пункт V2) */
+.header-right { display: flex; align-items: center; gap: .75rem; }
 
-.room-footer {
-  margin-top: 1.25rem;
-  padding-top: 1rem;
-  border-top: 1px solid var(--glass-border);
-  text-align: center;
+/* ---------- Горячие клавиши (review-пункт V4): свёрнутый поповер под плеером ---------- */
+
+.hotkeys-pop { margin-top: .35rem; font-size: .85rem; color: var(--text-muted); }
+.hotkeys-pop summary { cursor: pointer; user-select: none; width: fit-content; }
+.hotkeys-list { margin: .45rem 0 0; padding-left: 1.1rem; display: grid; gap: .2rem; }
+.hotkeys-list kbd {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  background: rgba(255, 255, 255, .08);
+  border: 1px solid var(--glass-border);
+  border-radius: 4px;
+  padding: 0 .3em;
+  font-size: .8em;
 }
+
+/* ---------- Буферизация (review-пункт V3): спиннер поверх видео ---------- */
+
+.buffering {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .6rem;
+  background: rgba(10, 12, 18, .45);
+  color: #dfe3ee;
+  font-size: .9rem;
+  z-index: 2;
+}
+.buffering[hidden] { display: none; }
+.buf-ring {
+  width: 22px; height: 22px;
+  border: 3px solid rgba(255, 255, 255, .25);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: bufSpin .8s linear infinite;
+}
+@keyframes bufSpin { to { transform: rotate(360deg); } }
 
 /* ---------- Мобильная раскладка ---------- */
 
@@ -962,4 +996,6 @@ input[type="file"].sr-only-file {
     transition-duration: .01ms !important;
   }
   body::before, .bg-layer2 { display: none; }
+  /* V7: бесконечный shimmer по primary-кнопке — полностью гасим (не только замедляем) */
+  button.primary::before { animation: none; opacity: 0; }
 }

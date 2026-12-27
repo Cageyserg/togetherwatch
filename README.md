@@ -25,6 +25,7 @@ PORT=8080 npm start  # свой порт
 
 ```bash
 npm test           # smoke-тест: комнаты, загрузка, Range, сокет-протокол
+npm run test:sync  # интеграционная проверка синхронизации (нужен запущенный сервер)
 ```
 
 ## HTTP API
@@ -40,7 +41,7 @@ npm test           # smoke-тест: комнаты, загрузка, Range, с
 
 ```json
 {
-  "id": "ab3d9k",
+  "id": "K7QMX4ZT",
   "hasVideo": true,
   "video": { "name": "clip.mp4", "size": 123456, "mime": "video/mp4" },
   "state": "playing",
@@ -79,9 +80,10 @@ curl -H 'Range: bytes=0-1023' http://localhost:3000/v/<roomId> -o /dev/null -D -
 
 | Событие | Payload |
 |---|---|
-| `room:joined` | `{ state, positionMs, rate, serverTs, participantId, isHost, host, participants }` |
-| `room:state` | `{ state, positionMs, rate, serverTs, host, participants }` — снапшот |
+| `room:joined` | `{ state, positionMs, rate, serverTs, participantId, isHost, host, participants, chat }` — снапшот с историей чата |
+| `room:state` | `{ state, positionMs, rate, serverTs, host, participants, chat }` — снапшот |
 | `room:event` | `{ type: 'join'\|'leave'\|'video:ready'\|'control-transfer', ... }` |
+| `chat:message` | `{ id, from, name, text, ts }` — новое сообщение чата (`from` = participantId отправителя) |
 | `control:denied` | `{ reason }` — отправителю, который не является хостом |
 
 Для `control-transfer` payload содержит `newHost: { id, name }`.
@@ -96,4 +98,11 @@ curl -H 'Range: bytes=0-1023' http://localhost:3000/v/<roomId> -o /dev/null -D -
 - Если хост покидает комнату, права переходят первому оставшемуся участнику
   (детерминированно, по времени подключения) с рассылкой `control-transfer`.
 
-Комнаты живут в памяти процесса; при отсутствии видео `state='idle'`.
+Комнаты живут в памяти процесса: при рестарте сервера все комнаты и загруженные
+видеофайлы теряются (для такого интра-проекта это приемлемо; БД не используется).
+Когда из комнаты выходит последний участник, она удаляется с задержкой
+`ROOM_GRACE_MS` (по умолчанию 45 с, настраивается через переменную окружения):
+за это время хост успевает перезагрузить страницу или вернуться по коду —
+комната и её видео переживают короткий перерыв. Коды комнат — 8 символов
+(`A-Z2-9`, ~8.5·10¹¹ вариантов). К API и сокет-соединениям применён
+per-IP rate-limit (создание/загрузка комнат — 10 запросов/мин, подключения — 60/мин).

@@ -6,7 +6,7 @@
  *   B. host model: non-host control ignored; control:transfer; post-transfer rights
  *   C. late joiner C gets correct start position (formula, ±500 ms)
  *
- * Usage: node tests/sync_check.mjs [baseUrl]   (default http://localhost:3117)
+ * Usage: node test/sync_check.mjs [baseUrl]   (default http://localhost:3117)
  */
 import { io } from 'socket.io-client';
 
