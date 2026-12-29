@@ -673,7 +673,7 @@ async function findWorkingFreeProxy(videoId) {
   // Hard wall-clock budget: free-proxy hunting must not eat the whole resolve
   // timeout — the youtubei retry phase after it needs room too.
   const scan = Promise.all(candidates.map((p) => proxyPassesYoutube(p, videoId)));
-  const deadline = new Promise((res) => setTimeout(() => res('deadline'), 45_000));
+  const deadline = new Promise((res) => setTimeout(() => res('deadline'), 35_000));
   const results = await Promise.race([scan, deadline]);
   if (results === 'deadline') return { url: null, listSize: list.length, tried: candidates.length };
   for (let i = 0; i < candidates.length; i += 1) {
@@ -699,13 +699,13 @@ async function queryYoutubeClients(videoId, dispatcher) {
       });
       try {
         resp = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-          method: 'POST', ua: UA, viaProxy: true, dispatcher, body, timeoutMs: 10_000,
+          method: 'POST', ua: UA, viaProxy: true, dispatcher, body, timeoutMs: dispatcher ? 8_000 : 6_000,
         });
       } catch (err) {
         // Free proxies are flaky — one retry often lands on a working connection.
         if (!dispatcher) throw err;
         resp = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-          method: 'POST', ua: UA, viaProxy: true, dispatcher, body, timeoutMs: 10_000,
+          method: 'POST', ua: UA, viaProxy: true, dispatcher, body, timeoutMs: 8_000,
         });
       }
       const status = resp && resp.playabilityStatus && resp.playabilityStatus.status;
@@ -727,6 +727,8 @@ async function queryYoutubeClients(videoId, dispatcher) {
 }
 
 async function resolveYouTube(videoId) {
+  const t0 = Date.now();
+  const elapsed = () => `${((Date.now() - t0) / 1000).toFixed(0)}s`;
   let { data, okResponses, errors } = await queryYoutubeClients(videoId, null);
   let proxyNote = '';
   if (!data && !okResponses.length) {
@@ -803,7 +805,7 @@ async function resolveYouTube(videoId) {
       };
     }
     errors.push(...piped.errors);
-    throw new Error(`YouTube недоступен${proxyNote} (${errors.join('; ')})`);
+    throw new Error(`YouTube недоступен${proxyNote} (t=${elapsed()}; ${errors.join('; ')})`);
   }
 
   const manifest = data.streamingData.hlsManifestUrl;
