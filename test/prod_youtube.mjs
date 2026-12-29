@@ -43,7 +43,9 @@ for (const u of [ready.videoProxyUrl, ready.audioProxyUrl]) {
   const res = await fetch(BASE + u, { headers: { range: 'bytes=0-65535' } });
   const buf = await res.arrayBuffer();
   console.log(u.split('/').pop(), res.status, buf.byteLength, 'bytes');
-  if (res.status !== 206 || buf.byteLength < 1000) throw new Error('relay failed for ' + u);
+  if (res.status !== 206 || buf.byteLength < 1000) {
+    throw new Error('relay failed for ' + u + ' status=' + res.status + ' body=' + Buffer.from(buf).toString('utf8').slice(0, 300));
+  }
 }
 console.log('PROD YOUTUBE DUAL OK');
 socket.close();

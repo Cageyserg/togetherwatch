@@ -705,8 +705,12 @@ async function findWorkingFreeProxy(videoId) {
 // прокси: большинство бесплатных http-прокси не поддерживают CONNECT до :443.
 // Поэтому для ретрансляции ищем отдельного «relay-способного» кандидата range-тестом.
 const PROXY_RELAY_TIMEOUT_MS = 6_000;
-const RELAY_PROXY_MAX_CANDIDATES = 120;
-const RELAY_SCAN_DEADLINE_MS = 25_000;
+const RELAY_PROXY_MAX_CANDIDATES = 240;
+const RELAY_SCAN_DEADLINE_MS = 40_000;
+</parameter>
+<function name="edit">
+<parameter=file_path>
+/other utilities/Sites/TogetherWatch/media.js
 let relayProxyCache = { at: 0, url: null };
 
 /** True when the proxy CONNECTs to googlevideo and actually returns bytes. */
@@ -869,6 +873,7 @@ async function resolveYouTubeInner(videoId) {
         proxyUrl: `/api/hls/${token}/video.mp4`,
         videoProxyUrl: `/api/hls/${token}/video.mp4`,
         audioProxyUrl: `/api/hls/${token}/audio.mp4`,
+        relayUsed: !!relayProxy,
       };
     }
     // Every InnerTube client family got bot-checked — fall back to public Piped
