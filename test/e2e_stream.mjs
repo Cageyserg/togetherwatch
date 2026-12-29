@@ -47,6 +47,10 @@ if (yt.stream?.proxyUrl) await checkProxyChain('MANIFEST', yt.stream.proxyUrl);
 const ya = await setStream('https://ru.yummyani.me/catalog/item/boevoy-master?video_id=1515412');
 console.log('YUMMYANI:', ya.type, ya.stream?.title, ya.stream?.durationMs, ya.message||'');
 if (ya.stream?.proxyUrl) await checkProxyChain('YA-MANIFEST', ya.stream.proxyUrl);
+// Kodik player title (no CVH entries) — resolves through the kodikplayer fallback.
+const yak = await setStream('https://ru.yummyani.me/catalog/item/monolog-farmacevta-3?video_id=1333265');
+console.log('YA-KODIK:', yak.type, yak.stream?.title, yak.message||'');
+if (yak.stream?.proxyUrl) await checkProxyChain('YA-KODIK', yak.stream.proxyUrl);
 sk.emit('sync:request');
 const snap = await Promise.race([ new Promise(r=>sk.once('room:state', r)), wait(3000).then(()=>null) ]);
 console.log('SNAP', snap ? ('hasStream='+snap.hasStream+' title='+(snap.stream&&snap.stream.title)) : 'no-state');
