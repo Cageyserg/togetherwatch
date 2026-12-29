@@ -701,6 +701,61 @@ async function findWorkingFreeProxy(videoId) {
   return { url: null, listSize: list.length, tried: candidates.length };
 }
 
+// youtubei через прокси — не гарантия, чтоgooglevideo пустит bytes через тот же
+// прокси: большинство бесплатных http-прокси не поддерживают CONNECT до :443.
+// Поэтому для ретрансляции ищем отдельного «relay-способного» кандидата range-тестом.
+const PROXY_RELAY_TIMEOUT_MS = 6_000;
+const RELAY_PROXY_MAX_CANDIDATES = 120;
+const RELAY_SCAN_DEADLINE_MS = 25_000;
+let relayProxyCache = { at: 0, url: null };
+
+/** True when the proxy CONNECTs to googlevideo and actually returns bytes. */
+async function proxyRelaysBytes(proxyUrl, streamUrl) {
+  // Flaky free proxies: two attempts per candidate roughly doubles hit rate.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const { ProxyAgent } = require('undici');
+      const res = await undiciFetch(streamUrl, {
+        headers: { range: 'bytes=0-1000', 'user-agent': UA },
+        dispatcher: new ProxyAgent(`http://${proxyUrl}`),
+        signal: AbortSignal.timeout(PROXY_RELAY_TIMEOUT_MS),
+      });
+      if (!res.ok && res.status !== 206) return false; // definite answer — no retry
+      const buf = Buffer.from(await res.arrayBuffer());
+      return buf.length > 0;
+    } catch { /* connection-level failure — worth one more try */ }
+  }
+  return false;
+}
+
+/** First free proxy that can relay real stream bytes, cached while alive. */
+async function findRelayCapableProxy(streamUrl, excludeUrl) {
+  if (Date.now() - relayProxyCache.at < FREE_PROXY_LIST_TTL_MS && relayProxyCache.url) {
+    return relayProxyCache.url;
+  }
+  const list = await fetchFreeProxyLists();
+  if (!list.length) return null;
+  // Shuffle so we don't always hammer the same head of the list.
+  for (let i = list.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  const candidates = list.filter((p) => p !== excludeUrl).slice(0, RELAY_PROXY_MAX_CANDIDATES);
+  // Batched with early exit so a hit in batch 1 doesn't wait for the whole list.
+  const deadline = Date.now() + RELAY_SCAN_DEADLINE_MS;
+  for (let i = 0; i < candidates.length; i += 24) {
+    if (Date.now() > deadline) break;
+    const batch = candidates.slice(i, i + 24);
+    const results = await Promise.all(batch.map(async (p) => ((await proxyRelaysBytes(p, streamUrl)) ? p : null)));
+    const hit = results.find(Boolean);
+    if (hit) {
+      relayProxyCache = { at: Date.now(), url: hit };
+      return hit;
+    }
+  }
+  return null;
+}
+
 /** One pass over all InnerTube clients; `dispatcher` routes via a free proxy. */
 async function queryYoutubeClients(videoId, dispatcher) {
   const errors = [];
@@ -793,11 +848,15 @@ async function resolveYouTubeInner(videoId) {
     for (const resp of okResponses) {
       const dual = pickAdaptiveStreams(resp);
       if (!dual) continue;
+      // googlevideo also 403s datacenter IPs: when youtubei resolved through a
+      // free proxy, bytes must be relayed through another one that actually
+      // supports CONNECT to googlevideo (most free http proxies don't).
+      const relayProxy = usedProxy ? await findRelayCapableProxy(dual.videoUrl, usedProxy) : null;
       const token = newToken();
       tokens.set(token, {
         videoUrl: dual.videoUrl,
         audioUrl: dual.audioUrl,
-        proxy: usedProxy,
+        proxy: relayProxy,
         createdAt: Date.now(),
         lastUsed: Date.now(),
       });
@@ -851,7 +910,9 @@ async function resolveYouTubeInner(videoId) {
   const title = (data.videoDetails && data.videoDetails.title) || videoId;
 
   // Verify + pre-parse the master playlist so the token is ready immediately.
-  const { token } = await createHlsEntry(manifest, 'https://www.youtube.com/', usedProxy);
+  // Manifest/segments live on googlevideo too — relay needs a CONNECT-capable proxy.
+  const manifestProxy = usedProxy ? await findRelayCapableProxy(manifest, usedProxy) : null;
+  const { token } = await createHlsEntry(manifest, 'https://www.youtube.com/', manifestProxy);
 
   return {
     kind: 'youtube',
