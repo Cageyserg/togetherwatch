@@ -1657,3 +1657,12 @@ function renderStreamStatus(stream) {
     lobbyNameEl.focus();
   }
 })();
+// Лендинг-CTA («Начать сейчас» и якорные ссылки #lobby-form): нативный якорь
+// плавно скроллит к форме (scroll-behavior: smooth в styles.css), а здесь
+// дополнительно ставим фокус в поле «Ваше имя» после завершения скролла.
+document.addEventListener('click', (e) => {
+  const a = e.target instanceof Element ? e.target.closest('a[href="#lobby-form"]') : null;
+  if (!a) return;
+  // ~450мс — типичная длительность плавного скролла на длинной странице.
+  setTimeout(() => { lobbyNameEl.focus({ preventScroll: true }); }, 450);
+});

@@ -475,22 +475,6 @@ button.ghost:hover { background: rgba(255, 255, 255, 0.06); border-color: rgba(1
 .wave-divider { width: 100%; line-height: 0; margin: 1.5rem 0 .5rem; pointer-events: none; }
 .wave-divider svg { display: block; width: 100%; height: clamp(60px, 9vw, 120px); }
 
-/* ---------- Logos Section ---------- */
-.logos { text-align: center; padding-block: 1.2rem 2.5rem; }
-.logos-caption { color: var(--muted); font-size: .8rem; letter-spacing: .06em; text-transform: uppercase; margin: 0 0 1.1rem; }
-.logos-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 1rem 2.2rem; }
-.logo-item {
-  display: inline-flex;
-  align-items: center;
-  gap: .45rem;
-  color: rgba(241, 242, 246, 0.4);
-  font-weight: 700;
-  font-size: .95rem;
-  letter-spacing: .02em;
-  transition: color .25s, filter .25s;
-}
-.logo-item:hover { color: rgba(241, 242, 246, 0.75); filter: drop-shadow(0 0 10px rgba(124, 58, 237, 0.4)); }
-
 /* ---------- Features Grid (Bento) ---------- */
 .features-section { padding-block: 2rem 3rem; }
 .bento-grid {
@@ -563,89 +547,71 @@ button.ghost:hover { background: rgba(255, 255, 255, 0.06); border-color: rgba(1
 .ta-2 { background: linear-gradient(135deg, #7C3AED, #EC4899); box-shadow: 0 0 16px rgba(124, 58, 237, 0.4); }
 .ta-3 { background: linear-gradient(135deg, #EC4899, #f472b6); box-shadow: 0 0 16px rgba(236, 72, 153, 0.4); }
 
-/* ---------- Pricing Section ---------- */
-.pricing { padding-block: 2rem 3rem; scroll-margin-top: 2rem; }
-.pricing-grid {
+/* ---------- Как это работает (шаги + «100% бесплатно») ---------- */
+.steps { padding-block: 2rem 3.4rem; scroll-margin-top: 2rem; }
+.steps-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 1.5rem;
   align-items: stretch;
 }
-@media (max-width: 900px) { .pricing-grid { grid-template-columns: 1fr; } }
+@media (max-width: 900px) { .steps-grid { grid-template-columns: 1fr; } }
 
-.plan-card {
+.step-card {
   position: relative;
   border-radius: var(--radius-lg);
-  padding: 1.6rem 1.4rem 1.5rem;
+  padding: 1.5rem 1.4rem 1.4rem;
   display: flex;
   flex-direction: column;
-  gap: .9rem;
+  gap: .5rem;
 }
-.plan-name { margin: 0; font-size: 1.05rem; font-weight: 700; letter-spacing: .02em; }
-.plan-price { margin: 0; font-size: 2.3rem; font-weight: 800; letter-spacing: -0.03em; color: var(--text); }
-.plan-per { font-size: .85rem; font-weight: 500; color: var(--muted); margin-left: .25rem; }
-.plan-list { list-style: none; margin: 0; padding: 0; flex: 1; display: flex; flex-direction: column; gap: .5rem; }
-.plan-list li {
+.step-num {
+  font-size: 2.1rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1;
+  margin-bottom: .35rem;
+}
+.step-card h3 { margin: 0; font-size: 1.02rem; font-weight: 700; letter-spacing: -0.01em; }
+.step-card p { margin: 0; color: var(--muted); font-size: .87rem; line-height: 1.6; }
+
+/* Центральная неоновая карточка «100% бесплатно и без ограничений» */
+.free-banner {
   position: relative;
-  padding-left: 1.35rem;
-  color: var(--muted);
-  font-size: .87rem;
-}
-.plan-list li::before {
-  content: "✓";
-  position: absolute; left: 0; top: 0;
-  color: var(--accent);
-  font-weight: 700;
-}
-
-.plan-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 44px;
-  padding: .65rem 1rem;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--text);
-  font-weight: 600;
-  font-size: .92rem;
-  text-decoration: none;
-  transition: border-color .2s, background .2s, box-shadow .25s, transform .15s;
-}
-.plan-btn:hover { border-color: rgba(167, 139, 250, 0.5); background: rgba(255, 255, 255, 0.09); transform: translateY(-2px); }
-
-/* Pro: неоновая градиентная рамка + бейдж Popular */
-.plan-featured {
-  border: 1px solid transparent;
+  margin-top: 2.6rem;
+  border-radius: var(--radius-lg);
+  padding: 1.9rem 1.6rem 1.7rem;
+  text-align: center;
   /* Сплошная тёмная подложка поверх border-box-градиента: неон виден только
      как рамка (иначе полупрозрачное стекло пропустило бы градиент насквозь). */
+  border: 1px solid transparent;
   background:
     linear-gradient(#101119, #101119) padding-box,
     linear-gradient(140deg, #4F46E5, #7C3AED 45%, #EC4899) border-box;
   box-shadow: 0 0 34px rgba(124, 58, 237, 0.3), 0 0 80px rgba(236, 72, 153, 0.16), 0 12px 40px rgba(0, 0, 0, 0.45);
 }
-.plan-badge {
+.free-badge {
   position: absolute;
-  top: -0.85rem; left: 50%;
+  top: -0.9rem; left: 50%;
   transform: translateX(-50%);
-  padding: .28rem .95rem;
+  padding: .32rem 1.05rem;
   border-radius: 999px;
   font-size: .74rem;
   font-weight: 700;
   letter-spacing: .06em;
   text-transform: uppercase;
   color: #fff;
+  white-space: nowrap;
   background: linear-gradient(120deg, #4F46E5, #7C3AED 50%, #EC4899);
   box-shadow: 0 0 18px rgba(124, 58, 237, 0.5);
 }
-.plan-btn-neon {
-  border: none;
-  background: linear-gradient(120deg, #4F46E5, #7C3AED 48%, #EC4899);
-  color: #fff;
-  box-shadow: 0 0 25px rgba(124, 58, 237, 0.25), 0 6px 22px rgba(0, 0, 0, 0.4);
+.free-banner p {
+  margin: 0 auto;
+  max-width: 46rem;
+  color: var(--muted);
+  font-size: .92rem;
+  line-height: 1.65;
 }
-.plan-btn-neon:hover { background: linear-gradient(120deg, #5b52ea, #8b4af0 48%, #f0559f); box-shadow: 0 0 40px rgba(124, 58, 237, 0.45); }
 
 /* ---------- CTA Section ---------- */
 .cta { padding-block: 1rem 4.5rem; }
@@ -1145,8 +1111,7 @@ progress { width: 100%; height: .6rem; accent-color: var(--purple); border-radiu
   .hero { padding-top: 2.2rem; gap: 1.1rem; }
   .hero-card { padding: 1.2rem 1.1rem 1.1rem; }
   .join-row { flex-direction: column; }
-  .bento-grid, .testi-grid, .pricing-grid { grid-template-columns: 1fr; }
-  .logos-row { gap: .8rem 1.4rem; }
+  .bento-grid, .testi-grid, .steps-grid { grid-template-columns: 1fr; }
 }
 
 /* Мелкие экраны: отключаем тяжёлые эффекты */
