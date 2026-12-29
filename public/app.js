@@ -693,14 +693,51 @@ function setHasVideo(hasVideo, videoInfo, stream) {
   renderHostLabel();
 }
 
+/** Dual YouTube stream: InnerTube отдаёт video-only и audio-only URL отдельно —
+ *  скрытый <audio>-элемент синхронизируется с <video> (play/pause/seek/volume
+ *  + коррекция дрейфа по timeupdate). */
+function stopDualAudio() {
+  const d = S.dual;
+  if (!d) return;
+  for (const [el, type, fn] of d.handlers) el.removeEventListener(type, fn);
+  try { d.audio.pause(); } catch { /* элемент уже мёртв */ }
+  d.audio.removeAttribute('src');
+  try { d.audio.load(); } catch { /* noop */ }
+  S.dual = null;
+}
+
+function startDualAudio(stream) {
+  stopDualAudio();
+  const audio = document.createElement('audio');
+  audio.src = stream.audioProxyUrl;
+  audio.preload = 'auto';
+  const handlers = [];
+  const on = (el, type, fn) => { el.addEventListener(type, fn); handlers.push([el, type, fn]); };
+  on(videoEl, 'play', () => { audio.play().catch(() => {}); });
+  on(videoEl, 'pause', () => audio.pause());
+  on(videoEl, 'seeking', () => { try { audio.currentTime = videoEl.currentTime; } catch { /* noop */ } });
+  on(videoEl, 'ratechange', () => { audio.playbackRate = videoEl.playbackRate; });
+  on(videoEl, 'volumechange', () => { audio.volume = videoEl.volume; audio.muted = videoEl.muted; });
+  on(videoEl, 'timeupdate', () => {
+    const drift = audio.currentTime - videoEl.currentTime;
+    if (Math.abs(drift) > 0.5) { try { audio.currentTime = videoEl.currentTime; } catch { /* noop */ } }
+  });
+  S.dual = { audio, handlers };
+}
+
 /** Подключить удалённый поток (YouTube/yummyani через серверный прокси /api/hls). */
 function startHlsStream(stream) {
   S.stream = stream;
   S.videoSrcSet = false;
   // Старый src (файл/предыдущий поток) снимаем, чтобы MSE не спорил с ним.
   videoEl.removeAttribute('src');
+  stopDualAudio();
   const isMp4 = stream.format === 'mp4' || /\.mp4(?:$|\?)/.test(stream.proxyUrl || '');
-  if (isMp4) {
+  if (stream.format === 'dual' && stream.videoProxyUrl && stream.audioProxyUrl) {
+    // YouTube dual: видео через <video>, звук через синхронизированный <audio>.
+    videoEl.src = stream.videoProxyUrl;
+    startDualAudio(stream);
+  } else if (isMp4) {
     // Прямой MP4 через same-origin прокси (Piped fallback): нативный <video>.
     videoEl.src = stream.proxyUrl;
   } else if (window.Hls && Hls.isSupported()) {
@@ -729,6 +766,7 @@ function stopHlsStream() {
     try { S.hls.destroy(); } catch { /* инстанс уже мёртв */ }
     S.hls = null;
   }
+  stopDualAudio();
   S.stream = null;
   S.durationSec = 0;
 }

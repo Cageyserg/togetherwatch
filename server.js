@@ -215,6 +215,10 @@ function streamMeta(s) {
     durationMs: s.durationMs || 0,
     proxyUrl: s.proxyUrl,
     sourceUrl: s.sourceUrl,
+    // Dual YouTube streams (video-only + audio-only URLs from InnerTube).
+    ...(s.format === 'dual'
+      ? { videoProxyUrl: s.videoProxyUrl, audioProxyUrl: s.audioProxyUrl }
+      : {}),
   };
 }
 

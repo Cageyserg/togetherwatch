@@ -515,6 +515,34 @@ async function resolveYouTubeViaPiped(videoId) {
   return { errors };
 }
 
+/** Pick video + audio adaptive streams from an OK InnerTube response.
+ *  YouTube stopped serving HLS/DASH for plain VOD videos: InnerTube returns
+ *  separate video-only and audio-only URLs, so we play them as two streams
+ *  (the client syncs an <audio> element to the <video>). Prefer H.264/avc1
+ *  capped at 1080p for native <video> compatibility, fall back to VP9. */
+function pickAdaptiveStreams(resp) {
+  const sd = resp && resp.streamingData;
+  const formats = ((sd && sd.adaptiveFormats) || []).filter((f) => f && f.url);
+  const vids = formats.filter((f) => String(f.mimeType || '').startsWith('video/'));
+  const auds = formats.filter((f) => String(f.mimeType || '').startsWith('audio/'));
+  if (!vids.length || !auds.length) return null;
+
+  const byBitrate = (pool) => [...pool].sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+  const capped1080 = vids.filter((f) => Number(f.height) <= 1080);
+  const videoPool = capped1080.length ? capped1080 : vids;
+  const video =
+    byBitrate(videoPool.filter((f) => /avc1/.test(String(f.mimeType || ''))))[0] ||
+    byBitrate(videoPool)[0];
+  const audio =
+    byBitrate(auds.filter((f) => /opus/i.test(String(f.mimeType || ''))))[0] ||
+    byBitrate(auds)[0];
+  if (!video || !audio) return null;
+
+  const lengthSec = Number(resp.videoDetails && resp.videoDetails.lengthSeconds) ||
+    Number(resp.microformat && resp.microformat.playerMicroformatRenderer && resp.microformat.playerMicroformatRenderer.lengthSeconds) || 0;
+  return { videoUrl: video.url, audioUrl: audio.url, durationMs: lengthSec > 0 ? lengthSec * 1000 : 0 };
+}
+
 /** Fetch + pre-parse an upstream master playlist and register its token. */
 async function createHlsEntry(manifestUrl, referer) {
   const masterText = await fetchText(manifestUrl, { referer });
@@ -536,6 +564,7 @@ async function createHlsEntry(manifestUrl, referer) {
 async function resolveYouTube(videoId) {
   const errors = [];
   let data = null;
+  const okResponses = []; // OK-ответы без HLS — кандидат на dual-поток
   for (const client of YT_CLIENTS) {
     try {
       const resp = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
@@ -557,12 +586,36 @@ async function resolveYouTube(videoId) {
         data = resp;
         break;
       }
+      if (status === 'OK' && resp.streamingData) okResponses.push(resp);
       errors.push(`${client.clientName}: ${(resp && resp.playabilityStatus && resp.playabilityStatus.reason) || status || 'HLS-поток не найден'}`);
     } catch (err) {
       errors.push(`${client.clientName}: ${err.message}`);
     }
   }
   if (!data) {
+    // YouTube больше не отдаёт HLS/DASH для обычных VOD-видео: InnerTube
+    // возвращает отдельные video-only и audio-only URL. Пробуем dual-поток.
+    for (const resp of okResponses) {
+      const dual = pickAdaptiveStreams(resp);
+      if (!dual) continue;
+      const token = newToken();
+      tokens.set(token, {
+        videoUrl: dual.videoUrl,
+        audioUrl: dual.audioUrl,
+        createdAt: Date.now(),
+        lastUsed: Date.now(),
+      });
+      return {
+        kind: 'youtube',
+        format: 'dual',
+        title: (resp.videoDetails && resp.videoDetails.title) || videoId,
+        durationMs: dual.durationMs,
+        sourceUrl: `https://www.youtube.com/watch?v=${videoId}`,
+        proxyUrl: `/api/hls/${token}/video.mp4`,
+        videoProxyUrl: `/api/hls/${token}/video.mp4`,
+        audioProxyUrl: `/api/hls/${token}/audio.mp4`,
+      };
+    }
     // Every InnerTube client family got bot-checked — fall back to public Piped
     // instances, which resolve streams from their own servers.
     const piped = await resolveYouTubeViaPiped(videoId);
@@ -909,6 +962,23 @@ function createHlsProxyRouter() {
       else res.end();
     }
   });
+
+  // Dual-stream YouTube fallback: InnerTube returns separate video-only and
+  // audio-only URLs; relay each part with Range support like the MP4 route.
+  const relayAdaptive = (pickUrl) => async (req, res) => {
+    const entry = touch(req.params.token);
+    const url = entry && pickUrl(entry);
+    if (!url) return res.status(404).send('Unknown or expired stream token');
+    try {
+      const upstream = await fetchUpstreamRetry(url, { range: req.headers.range, ua: UA });
+      await relayUpstream(upstream, res);
+    } catch (err) {
+      if (!res.headersSent) res.status(502).json({ error: `stream fetch failed: ${err.message}` });
+      else res.end();
+    }
+  };
+  router.get('/:token/video.mp4', relayAdaptive((entry) => entry.videoUrl));
+  router.get('/:token/audio.mp4', relayAdaptive((entry) => entry.audioUrl));
 
   // Master playlist: cached at resolve time, rewritten on every request so the
   // token mapping stays stable even if the client asks again.
