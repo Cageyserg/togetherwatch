@@ -83,7 +83,7 @@ async function fetchUpstream(url, opts = {}) {
     headers,
     body: opts.body,
     redirect: 'follow',
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    signal: AbortSignal.timeout(opts.timeoutMs || FETCH_TIMEOUT_MS),
   };
   // Node's global fetch rejects a dispatcher option; undici's own fetch
   // honours it (ProxyAgent = HTTP CONNECT tunnel, works for socks5-less http).
@@ -522,7 +522,7 @@ async function resolveYouTubeViaPiped(videoId) {
   const errors = [];
   for (const base of PIPED_INSTANCES) {
     try {
-      const data = await fetchJson(`${base}/streams/${videoId}`, { ua: UA, viaProxy: true });
+      const data = await fetchJson(`${base}/streams/${videoId}`, { ua: UA, viaProxy: true, timeoutMs: 8_000 });
       const durationMs = Number(data.duration) > 0 ? Number(data.duration) * 1000 : 0;
       const hls = typeof data.hls === 'string' ? data.hls.trim() : '';
       if (hls) return { kind: 'hls', manifest: hls, title: data.title || videoId, durationMs };
@@ -684,13 +684,13 @@ async function queryYoutubeClients(videoId, dispatcher) {
       });
       try {
         resp = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-          method: 'POST', ua: UA, viaProxy: true, dispatcher, body,
+          method: 'POST', ua: UA, viaProxy: true, dispatcher, body, timeoutMs: 10_000,
         });
       } catch (err) {
         // Free proxies are flaky — one retry often lands on a working connection.
         if (!dispatcher) throw err;
         resp = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-          method: 'POST', ua: UA, viaProxy: true, dispatcher, body,
+          method: 'POST', ua: UA, viaProxy: true, dispatcher, body, timeoutMs: 10_000,
         });
       }
       const status = resp && resp.playabilityStatus && resp.playabilityStatus.status;
