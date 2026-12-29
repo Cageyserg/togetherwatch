@@ -670,7 +670,12 @@ async function findWorkingFreeProxy(videoId) {
   }
   const step = Math.max(1, Math.floor(list.length / PROXY_MAX_CANDIDATES));
   const candidates = list.filter((_, i) => i % step === 0).slice(0, PROXY_MAX_CANDIDATES);
-  const results = await Promise.all(candidates.map((p) => proxyPassesYoutube(p, videoId)));
+  // Hard wall-clock budget: free-proxy hunting must not eat the whole resolve
+  // timeout — the youtubei retry phase after it needs room too.
+  const scan = Promise.all(candidates.map((p) => proxyPassesYoutube(p, videoId)));
+  const deadline = new Promise((res) => setTimeout(() => res('deadline'), 45_000));
+  const results = await Promise.race([scan, deadline]);
+  if (results === 'deadline') return { url: null, listSize: list.length, tried: candidates.length };
   for (let i = 0; i < candidates.length; i += 1) {
     if (results[i]) {
       workingProxyCache = { at: Date.now(), url: candidates[i] };
