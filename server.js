@@ -361,6 +361,11 @@ app.post('/api/rooms', rateLimit(10), (req, res) => {
   });
 });
 
+// Health/version probe — lets us verify which build is live without Render API access.
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true, rev: 'cdb8c23', startedAt: Math.round(process.uptime()) });
+});
+
 // Room state.
 app.get('/api/rooms/:id', (req, res) => {
   const room = findRoom(req.params.id);
