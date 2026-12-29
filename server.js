@@ -16,6 +16,7 @@ const http = require('http');
 const express = require('express');
 const multer = require('multer');
 const { Server } = require('socket.io');
+const { resolveMediaUrl, createHlsProxyRouter } = require('./media');
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT = __dirname;
@@ -41,6 +42,9 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
  *   hostToken: string     secret returned at room creation; used to claim host
  *   host: { id, name } | null
  *   video: { filename, name, size, mime } | null
+ *   stream: { kind, title, durationMs, proxyUrl, sourceUrl } | null
+ *           remote HLS source (YouTube / ru.yummyani.me) resolved by media.js;
+ *           mutually exclusive with `video` — one active medium at a time
  *   state: 'idle' | 'playing' | 'paused'
  *   positionMs: number    last recorded position
  *   serverTs: number      Date.now() when positionMs was recorded
@@ -121,6 +125,7 @@ function createRoom() {
     hostToken: crypto.randomBytes(16).toString('hex'),
     host: null,
     video: null,
+    stream: null,
     state: 'idle',
     positionMs: 0,
     serverTs: Date.now(),
@@ -153,7 +158,9 @@ function roomSnapshot(room) {
     rate: room.rate,
     serverTs: Date.now(),
     hasVideo: !!room.video,
+    hasStream: !!room.stream,
     video: room.video ? videoMeta(room.video) : null,
+    stream: room.stream ? streamMeta(room.stream) : null,
     queue: room.queue.map(videoMeta),
     chat: room.chat.slice(),
     host: room.host ? { id: room.host.id, name: room.host.name } : null,
@@ -188,12 +195,26 @@ function roomInfo(room) {
   if (room.video) {
     info.video = videoMeta(room.video);
   }
+  if (room.stream) {
+    info.stream = streamMeta(room.stream);
+  }
   return info;
 }
 
 /** Wire-safe view of a stored video (filename included for cache-busting). */
 function videoMeta(v) {
   return { filename: v.filename, name: v.name, size: v.size, mime: v.mime };
+}
+
+/** Wire-safe view of a remote stream (proxy URL only; no upstream credentials). */
+function streamMeta(s) {
+  return {
+    kind: s.kind,
+    title: s.title,
+    durationMs: s.durationMs || 0,
+    proxyUrl: s.proxyUrl,
+    sourceUrl: s.sourceUrl,
+  };
 }
 
 function videoFilePath(room) {
@@ -250,6 +271,10 @@ app.use((req, res, next) => {
 });
 
 app.use(express.json());
+// HLS proxy for remote streams (YouTube / ru.yummyani.me): same-origin media
+// so the strict CSP (media-src 'self' blob:) stays intact and Russian users
+// reach YouTube through this server. Mounted before static so /api/* wins.
+app.use('/api/hls', createHlsProxyRouter());
 app.use('/', express.static(PUBLIC_DIR, {
   maxAge: '1h',
   etag: true,
@@ -376,8 +401,9 @@ app.post('/api/rooms/:id/video', rateLimit(10), (req, res) => {
       size: req.file.size,
       mime: mimeFor(req.file.filename),
     };
-    if (!room.video) {
+    if (!room.video && !room.stream) {
       // First video becomes the current one; playback state starts fresh.
+      // (A room shows either an uploaded video or a remote stream, not both.)
       room.video = meta;
       room.state = 'idle';
       room.positionMs = 0;
@@ -637,6 +663,8 @@ io.on('connection', (socket) => {
       serverTs: snap.serverTs,
       hasVideo: snap.hasVideo,
       video: snap.video,
+      hasStream: snap.hasStream,
+      stream: snap.stream,
       queue: snap.queue,
       chat: snap.chat,
       participantId: socket.id,
@@ -771,6 +799,35 @@ io.on('connection', (socket) => {
     io.to(roomId).emit('room:state', roomSnapshot(room));
   }));
 
+  // Set a remote stream (YouTube / ru.yummyani.me link) as the room's active
+  // medium. Host/admin only (same guard as playback controls). Resolution is
+  // async: success broadcasts 'stream:ready', failure answers 'stream:error'.
+  socket.on('control:stream:set', controlGuard(async (room, payload) => {
+    const url = payload && typeof payload.url === 'string' ? payload.url.trim() : '';
+    if (!url) {
+      socket.emit('stream:error', { message: 'Нет ссылки' });
+      return;
+    }
+    let stream;
+    try {
+      stream = streamMeta(await resolveMediaUrl(url));
+    } catch (err) {
+      socket.emit('stream:error', { message: err.message || 'Не удалось разобрать ссылку' });
+      return;
+    }
+    room.stream = stream;
+    // A room has at most one active medium: replacing an uploaded video.
+    if (room.video) fs.unlink(path.join(UPLOADS_DIR, room.video.filename), () => {});
+    room.video = null;
+    room.state = 'idle';
+    room.positionMs = 0;
+    room.serverTs = Date.now();
+    room.rate = 1;
+    room.updatedAt = Date.now();
+    io.to(roomId).emit('room:event', { type: 'stream:ready', stream });
+    io.to(roomId).emit('room:state', roomSnapshot(room));
+  }));
+
   // Promote the head of the queue to the current video; playback resets.
   // Host/admin only (same guard as playback controls).
   socket.on('control:skip', controlGuard((room) => {
@@ -781,6 +838,7 @@ io.on('connection', (socket) => {
     const next = room.queue.shift();
     if (room.video) fs.unlink(path.join(UPLOADS_DIR, room.video.filename), () => {});
     room.video = next;
+    room.stream = null; // promoting a queued file drops the remote stream
     room.state = 'idle';
     room.positionMs = 0;
     room.serverTs = Date.now();

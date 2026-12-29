@@ -92,6 +92,18 @@
             <p id="upload-status" class="muted"></p>
           </div>
 
+          <!-- Удалённое видео по ссылке (YouTube / ru.yummyani.me): хост или админ.
+               Сервер резолвит источник и проксирует HLS через /api/hls — ссылки
+               внешних CDN в браузер не отдаются (CSP media-src 'self'). -->
+          <div id="stream-panel" class="card stream-card" hidden>
+            <h3>Видео по ссылке</h3>
+            <form id="stream-form" class="stream-form" autocomplete="off">
+              <input id="stream-url" type="url" placeholder="Ссылка YouTube или ru.yummyani.me…" aria-label="Ссылка на видео">
+              <button id="btn-stream-set" type="submit" class="ghost" title="Включить поток в комнате">▶ Включить</button>
+            </form>
+            <p id="stream-status" class="muted"></p>
+          </div>
+
           <!-- Ожидание видео (для зрителей, пока хост не загрузил): пустое состояние с анимацией -->
           <div id="waiting-video" class="card empty-state" hidden>
             <div class="rings" aria-hidden="true"><span></span><span></span><span></span><b>▶</b></div>
@@ -186,6 +198,8 @@
 
   <!-- socket.io-client отдаётся самим сервером (без CDN и сборщиков) -->
   <script src="/socket.io/socket.io.js"></script>
+  <!-- hls.js vendored (jsdelivr 1.5.20): MSE-плеер для HLS-потоков YouTube/yummyani -->
+  <script src="/vendor/hls.min.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

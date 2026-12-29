@@ -80,6 +80,9 @@ const S = {
   seeking: false,         // идёт перетаскивание бегунка: снапшоты не двигают плеер
   queue: [],              // [{filename, name, size, mime}] — видео после текущего
   chat: [],               // [{id, name, text, ts}] — сообщения чата комнаты
+  stream: null,           // {kind, title, durationMs, proxyUrl, sourceUrl} — удалённый HLS-поток
+  hls: null,              // Hls-инстанс текущего потока (null для загруженного файла)
+  mediumKey: null,        // идентификатор текущего носителя: 'v:<файл>' | 's:<proxyUrl>' | null
 };
 
 // ---------------------- DOM ----------------------
@@ -133,6 +136,11 @@ const chatLogEl = $('chat-log');
 const chatFormEl = $('chat-form');
 const chatInputEl = $('chat-input');
 const toastsEl = $('toasts');
+const streamPanelEl = $('stream-panel');
+const streamFormEl = $('stream-form');
+const streamUrlEl = $('stream-url');
+const btnStreamSetEl = $('btn-stream-set');
+const streamStatusEl = $('stream-status');
 
 // ---------------------- Утилиты ----------------------
 
@@ -350,7 +358,7 @@ function onSnapshot(snap) {
   if (Array.isArray(snap.chat)) { S.chat = snap.chat; renderChat(); }
   if (typeof snap.hasVideo === 'boolean') {
     S.hasVideoSeen = true;
-    setHasVideo(snap.hasVideo, snap.video || null);
+    setHasVideo(snap.hasVideo, snap.video || null, snap.stream || null);
   } else if (!S.hasVideoFetchTried) {
     // Снапшот без hasVideo (старый сервер): один раз догружаем состояние по HTTP.
     S.hasVideoFetchTried = true;
@@ -396,6 +404,9 @@ function renderControls() {
   btnPlay.title = can ? 'Воспроизвести/пауза (Space)' : 'Управление только у хоста/админов';
   seekBarEl.title = can ? 'Перемотка (←/→ ±5 с, ↑/↓ ±10 с)' : 'Управление только у хоста/админов';
   rateSelectEl.title = can ? 'Скорость воспроизведения' : 'Управление только у хоста/админов';
+  // Панель «видео по ссылке» — хосту и админам (сервер controlGuard те же роли).
+  streamPanelEl.hidden = !can;
+  btnStreamSetEl.disabled = !can;
 }
 
 function renderHostLabel() {
@@ -632,32 +643,88 @@ function showToast(text, kind) {
 //  ВИДЕО: загрузка и переключение панелей
 // =====================================================================
 
-function setHasVideo(hasVideo, videoInfo) {
+function setHasVideo(hasVideo, videoInfo, stream) {
   S.hasVideo = hasVideo;
   if (videoInfo) S.videoInfo = videoInfo;
 
   // Панель загрузки видна хосту ВСЕГДА: пока видео нет — грузит первое,
   // когда видео уже играет — каждое следующее становится очередью.
   uploadPanelEl.hidden = !S.hostToken;
-  waitingVideoEl.hidden = !(hasVideo === false && !S.hostToken);
+  const hasStream = !!(stream && stream.proxyUrl);
+  waitingVideoEl.hidden = !(hasVideo === false && !hasStream && !S.hostToken);
   if (uploadHintEl) {
-    uploadHintEl.textContent = hasVideo
+    uploadHintEl.textContent = (hasVideo || hasStream)
       ? 'Новое видео встанет в очередь и включится автоматически.'
       : 'Видео в комнате ещё нет. Загрузить его может только создатель комнаты.';
   }
-  playerPanelEl.hidden = !hasVideo;
+  playerPanelEl.hidden = !(hasVideo || hasStream);
 
-  if (hasVideo && !S.videoSrcSet) {
-    // Раздача видео через HTTP Range на /v/:roomId
-    videoEl.src = `/v/${encodeURIComponent(S.roomId)}`;
-    S.videoSrcSet = true;
-    videoEl.load();
-    // Оверлей с контролами показываем один раз — когда видео впервые появляется.
-    // НЕ на каждом снапшоте: watchdog шлёт room:state каждые несколько секунд, и
-    // из-за этого контролы/курсор сами выскакивали во время просмотра (баг m00926).
-    showOverlayTemporarily();
+  // Переключение носителя (файл ↔ удалённый поток): меняем источник video
+  // только когда media по сути сменилась — повторные снапшоты не перезапускают.
+
+  const key = hasStream
+    ? `s:${stream.proxyUrl}`
+    : hasVideo ? `v:${(videoInfo && videoInfo.filename) || S.roomId || ''}` : null;
+  if (key !== S.mediumKey) {
+    S.mediumKey = key;
+    stopHlsStream();
+    S.stream = null;
+    if (hasStream) {
+      startHlsStream(stream);
+      showOverlayTemporarily();
+    } else if (hasVideo) {
+      // Раздача видео через HTTP Range на /v/:roomId
+      videoEl.src = `/v/${encodeURIComponent(S.roomId)}`;
+      S.videoSrcSet = true;
+      videoEl.load();
+      // Оверлей с контролами показываем один раз — когда видео впервые появляется.
+      // НЕ на каждом снапшоте: watchdog шлёт room:state каждые несколько секунд, и
+      // из-за этого контролы/курсор сами выскакивали во время просмотра (баг m00926).
+      showOverlayTemporarily();
+    } else {
+      videoEl.removeAttribute('src');
+      videoEl.load();
+      S.videoSrcSet = false;
+    }
   }
+  renderStreamStatus(hasStream ? stream : null);
   renderHostLabel();
+}
+
+/** Подключить удалённый HLS-поток (YouTube/yummyani через серверный прокси /api/hls). */
+function startHlsStream(stream) {
+  S.stream = stream;
+  S.videoSrcSet = false;
+  // Старый src (файл/предыдущий поток) снимаем, чтобы MSE не спорил с ним.
+  videoEl.removeAttribute('src');
+  if (window.Hls && Hls.isSupported()) {
+    const hls = new Hls({ lowLatencyMode: false, enableWorker: true });
+    hls.on(Hls.Events.ERROR, (_evt, data) => {
+      if (data && data.fatal) {
+        showRoomError('Ошибка воспроизведения потока. Хост может попробовать включить снова.');
+      }
+    });
+    hls.loadSource(stream.proxyUrl);
+    hls.attachMedia(videoEl);
+    S.hls = hls;
+  } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+    // Safari без MSE-поддержки hls.js — нативный HLS; прокси same-origin, CSP позволяет.
+    videoEl.src = stream.proxyUrl;
+  } else {
+    showRoomError('Браузер не поддерживает потоковое видео (HLS).');
+  }
+  // Длительность из мета сервера (0 = неизвестна, пока не придут метаданные).
+  S.durationSec = stream.durationMs > 0 ? stream.durationMs / 1000 : 0;
+}
+
+/** Остановить текущий HLS-поток (при смене носителя или выходе из комнаты). */
+function stopHlsStream() {
+  if (S.hls) {
+    try { S.hls.destroy(); } catch { /* инстанс уже мёртв */ }
+    S.hls = null;
+  }
+  S.stream = null;
+  S.durationSec = 0;
 }
 
 /** Загрузка видео создателем комнаты: POST /api/rooms/:id/video (file + hostToken), прогресс через XHR.
@@ -809,6 +876,14 @@ function connectSocket(roomId, name) {
   // Эхо состояния: применяется ВСЕГДА (и после чужих control-действий, и по sync:request)
   socket.on('room:state', (snap) => onSnapshot(snap));
 
+  // Ошибки включения потока приходят отдельным событием (см. control:stream:set
+  // на сервере) — не room:event, поэтому слушаем напрямую.
+  socket.on('stream:error', (ev) => {
+    streamStatusEl.textContent = '';
+    showRoomError((ev && ev.message) || 'Не удалось включить видео по ссылке.');
+    if (S.socket) S.socket.emit('sync:request');
+  });
+
   // Чат: сервер — источник истины, своё сообщение вернётся эхом.
   socket.on('chat:message', (msg) => {
     if (!msg || typeof msg.text !== 'string') return;
@@ -839,10 +914,21 @@ function connectSocket(roomId, name) {
       }
       case 'video:ready':
         // Видео загрузили все — начинаем синхронно: применяем свежий снапшот.
-        setHasVideo(true, ev.video || null);
+        setHasVideo(true, ev.video || null, ev.stream || null);
         if (ev.skipped) showToast('Сейчас играет следующее видео из очереди', 'info');
         socket.emit('sync:request');
         break;
+      case 'stream:ready':
+        // Хост включил удалённый поток (YouTube/yummyani): сервер разрешил ссылку
+        // и проксирует HLS через /api/hls. Свежий снапшот подтянем sync-запросом.
+        if (ev.stream) {
+          setHasVideo(false, null, ev.stream);
+          showToast(`Включено видео: ${ev.stream.title || 'поток'}`, 'info');
+        }
+        socket.emit('sync:request');
+        break;
+      // 'stream:error' обрабатывается отдельным socket.on выше (сервер шлёт его
+      // как самостоятельное событие, а не внутри room:event).
       case 'queue:added':
         // Кто-то загрузил видео поверх текущего — оно в очереди (не текущее).
         if (ev.item && !S.queue.some(q => q.filename === ev.item.filename)) {
@@ -904,7 +990,7 @@ async function fetchRoomState() {
       return;
     }
     const data = await res.json();
-    if (typeof data.hasVideo === 'boolean' && !S.hasVideoSeen) setHasVideo(data.hasVideo, data.video || null);
+    if (typeof data.hasVideo === 'boolean' && !S.hasVideoSeen) setHasVideo(data.hasVideo, data.video || null, data.stream || null);
     if (data.host) S.host = data.host;
     if (Array.isArray(data.participants)) S.participants = data.participants;
     if (Array.isArray(data.admins)) S.admins = data.admins;
@@ -996,6 +1082,7 @@ function leaveRoom() {
   S.snap = null; S.durationSec = 0; S.videoSrcSet = false; S.seeking = false;
   S.autoConnecting = false;
   S.queue = []; S.chat = [];
+  stopHlsStream(); S.mediumKey = null;
   // UI: лобби вместо комнаты, ошибки/статус/загрузка сброшены.
   roomErrorEl.hidden = true; roomErrorEl.textContent = '';
   showLobbyError('');
@@ -1373,6 +1460,7 @@ videoEl.addEventListener('canplay', () => { bufferingEl.hidden = true; });
 // Ошибки видео (review-пункт V3): сообщение по коду MediaError вместо одной фразы.
 videoEl.addEventListener('error', () => {
   bufferingEl.hidden = true;
+  if (S.hls) return; // hls.js репортит фатальные ошибки потока сам (Hls.Events.ERROR)
   if (!S.hasVideo) return;
   const code = videoEl.error ? videoEl.error.code : 0;
   const hint = {
@@ -1383,6 +1471,37 @@ videoEl.addEventListener('error', () => {
   }[code] || 'Не удалось загрузить видеофайл.';
   showRoomError(hint);
 });
+
+// =====================================================================
+//  ВИДЕО ПО ССЫЛКЕ (YouTube / yummyani): хост/админ включает удалённый
+//  поток, сервер резолвит его в HLS и проксирует через /api/hls.
+// =====================================================================
+
+streamFormEl.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!S.socket || !canControl()) return;
+  const url = streamUrlEl.value.trim();
+  if (!url) { showRoomError('Введите ссылку на видео YouTube или yummyani.'); return; }
+  streamStatusEl.textContent = 'Разбираем ссылку…';
+  btnStreamSetEl.disabled = true;
+  try {
+    S.socket.emit('control:stream:set', { url });
+  } catch {
+    streamStatusEl.textContent = '';
+    btnStreamSetEl.disabled = false;
+  }
+});
+
+/** Показать результат включения потока: успех/ошибка из снапшота. */
+function renderStreamStatus(stream) {
+  if (!S.isHost && !canControl()) { streamStatusEl.textContent = ''; return; }
+  if (stream && stream.proxyUrl) {
+    streamStatusEl.textContent = stream.title ? `Сейчас: ${stream.title}` : 'Поток включён.';
+  } else {
+    streamStatusEl.textContent = '';
+  }
+  btnStreamSetEl.disabled = !canControl();
+}
 
 // =====================================================================
 //  СТАРТ: ссылка /?room=CODE — сразу просим имя и подключаемся
