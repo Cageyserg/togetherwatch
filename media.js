@@ -593,12 +593,14 @@ async function createHlsEntry(manifestUrl, referer) {
 // until it dies. Video bytes never flow through the proxy — only metadata.
 
 const FREE_PROXY_LISTS = [
-  'https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=all',
+  // FusionProxies (updated every 30 min) empirically has the highest
+  // youtubei pass-rate; proxyscrape is mostly dead / CONNECT-incapable.
   'https://raw.githubusercontent.com/FusionProxies/free-proxy-list/main/proxies/http.txt',
+  'https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=all',
 ];
 const FREE_PROXY_LIST_TTL_MS = 30 * 60 * 1000;
-const PROXY_TEST_TIMEOUT_MS = 6_000;
-const PROXY_MAX_CANDIDATES = 80;
+const PROXY_TEST_TIMEOUT_MS = 8_000;
+const PROXY_MAX_CANDIDATES = 120;
 let freeProxyListsCache = { at: 0, items: [] };
 let workingProxyCache = { at: 0, url: null };
 
