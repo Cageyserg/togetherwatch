@@ -4,8 +4,10 @@
  * Resolves YouTube and ru.yummyani.me links to an HLS stream and exposes it
  * through a same-origin proxy, because:
  *   - the page CSP allows only `media-src 'self' blob:` (no external media),
- *   - YouTube is blocked for end users in Russia while the render server is
- *     not — the server fetches the stream and relays it to every client.
+ *   - YouTube is blocked for end users in Russia, and youtubei bot-checks
+ *     datacenter IPs (Render → 403): set YT_PROXY to a residential HTTP(S)
+ *     proxy so the server can resolve streams there — the server fetches the
+ *     stream and relays it to every client.
  *
  * Flow: resolveMediaUrl(raw) → { kind, title, durationMs, sourceUrl, proxyUrl }
  *   proxyUrl = /api/hls/<token>/master.m3u8 — the browser (hls.js) loads it,
@@ -16,9 +18,25 @@
 
 const crypto = require('crypto');
 const express = require('express');
+const { fetch: undiciFetch, ProxyAgent } = require('undici');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const FETCH_TIMEOUT_MS = 20_000;
+
+// Optional outbound proxy for YouTube/Piped metadata calls. youtubei now
+// bot-checks datacenter IPs (Render → 403 on every client); setting YT_PROXY
+// (or HTTPS_PROXY) to a residential HTTP(S) proxy restores resolution on
+// Render. Only playlist/API requests go through it — stream bytes still
+// relay direct from the CDN so the proxy isn't charged for video traffic.
+const YT_PROXY_URL = process.env.YT_PROXY || process.env.HTTPS_PROXY || '';
+let ytProxyDispatcher = null;
+if (YT_PROXY_URL) {
+  try {
+    ytProxyDispatcher = new ProxyAgent(YT_PROXY_URL);
+  } catch (err) {
+    console.warn(`YT_PROXY ignored (${err.message})`);
+  }
+}
 
 // Idle TTL for resolved streams: HLS manifests from YouTube/yummyani expire
 // sooner or later; a token lives while it keeps being used.
@@ -60,14 +78,19 @@ async function fetchUpstream(url, opts = {}) {
   const headers = { 'user-agent': opts.ua || UA, ...(opts.headers || {}) };
   if (opts.range) headers.range = opts.range;
   if (opts.referer) headers.referer = opts.referer;
-  const res = await fetch(url, {
+  const init = {
     method: opts.method || 'GET',
     headers,
     body: opts.body,
     redirect: 'follow',
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  return res;
+  };
+  // Node's global fetch rejects a dispatcher option; undici's own fetch
+  // honours it (ProxyAgent = HTTP CONNECT tunnel, works for socks5-less http).
+  if (opts.viaProxy && ytProxyDispatcher) {
+    return undiciFetch(url, { ...init, dispatcher: ytProxyDispatcher });
+  }
+  return fetch(url, init);
 }
 
 async function fetchText(url, opts) {
@@ -498,7 +521,7 @@ async function resolveYouTubeViaPiped(videoId) {
   const errors = [];
   for (const base of PIPED_INSTANCES) {
     try {
-      const data = await fetchJson(`${base}/streams/${videoId}`, { ua: UA });
+      const data = await fetchJson(`${base}/streams/${videoId}`, { ua: UA, viaProxy: true });
       const durationMs = Number(data.duration) > 0 ? Number(data.duration) * 1000 : 0;
       const hls = typeof data.hls === 'string' ? data.hls.trim() : '';
       if (hls) return { kind: 'hls', manifest: hls, title: data.title || videoId, durationMs };
@@ -570,6 +593,7 @@ async function resolveYouTube(videoId) {
       const resp = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
         method: 'POST',
         ua: UA,
+        viaProxy: true,
         body: JSON.stringify({
           context: {
             client: {
