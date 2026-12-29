@@ -20,11 +20,19 @@ const joined = await new Promise((res, rej) => {
   setTimeout(() => rej(new Error('join timeout')), 20000);
 });
 if (!joined || joined.error) throw new Error('join failed: ' + JSON.stringify(joined));
-console.log('joined, isHost:', joined.isHost);
+console.log('joined, ack:', JSON.stringify(joined));
 
+// Server broadcasts readiness as room:event {type:'stream:ready'} and failures
+// both as stream:error (direct) and room:event — listen to all shapes.
 const ready = await new Promise((res, rej) => {
-  socket.on('stream:ready', (s) => res(s && s.stream ? s.stream : s));
-  socket.on('stream:error', (e) => rej(new Error(e && e.message ? e.message : JSON.stringify(e))));
+  const onReady = (s) => res(s && s.stream ? s.stream : s);
+  const onErr = (e) => rej(new Error(e && e.message ? e.message : JSON.stringify(e)));
+  socket.on('stream:ready', onReady);
+  socket.on('stream:error', onErr);
+  socket.on('room:event', (ev) => {
+    if (ev && ev.type === 'stream:ready') onReady(ev);
+    else if (ev && ev.type === 'stream:error') onErr(ev);
+  });
   socket.emit('control:stream:set', { url: VIDEO });
   setTimeout(() => rej(new Error('resolve timeout')), 200000);
 });

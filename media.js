@@ -94,6 +94,19 @@ async function fetchUpstream(url, opts = {}) {
   return fetch(url, init);
 }
 
+// Cache one ProxyAgent per proxy URL — relaying stream bytes through the same
+// free proxy that resolved the video (googlevideo also 403s datacenter IPs).
+const proxyDispatchers = new Map();
+function proxyDispatcherFor(proxyUrl) {
+  if (!proxyUrl) return null;
+  let d = proxyDispatchers.get(proxyUrl);
+  if (!d) {
+    d = new ProxyAgent(`http://${proxyUrl}`);
+    proxyDispatchers.set(proxyUrl, d);
+  }
+  return d;
+}
+
 async function fetchText(url, opts) {
   const res = await fetchUpstream(url, opts);
   if (!res.ok) throw new Error(`upstream ${res.status} for ${redact(url)}`);
@@ -568,8 +581,9 @@ function pickAdaptiveStreams(resp) {
 }
 
 /** Fetch + pre-parse an upstream master playlist and register its token. */
-async function createHlsEntry(manifestUrl, referer) {
-  const masterText = await fetchText(manifestUrl, { referer });
+async function createHlsEntry(manifestUrl, referer, proxy) {
+  const dispatcher = proxyDispatcherFor(proxy);
+  const masterText = await fetchText(manifestUrl, { referer, viaProxy: !!dispatcher, dispatcher });
   const token = newToken();
   const entry = {
     upstreamMaster: manifestUrl,
@@ -577,6 +591,7 @@ async function createHlsEntry(manifestUrl, referer) {
     variants: [],
     segments: new Map(),
     keys: new Map(),
+    proxy: proxy || null,
     createdAt: Date.now(),
     lastUsed: Date.now(),
   };
@@ -590,7 +605,8 @@ async function createHlsEntry(manifestUrl, referer) {
 // REQUIRED). Public free proxy lists occasionally contain residential/mobile
 // IPs that pass the check. On total failure we fetch fresh lists, test
 // candidates in parallel against youtubei, and reuse the first working one
-// until it dies. Video bytes never flow through the proxy — only metadata.
+// until it dies. Stream bytes are relayed through that same proxy when the
+// resolve needed it (googlevideo also 403s datacenter IPs).
 
 const FREE_PROXY_LISTS = [
   // FusionProxies (updated every 30 min) empirically has the highest
@@ -744,6 +760,7 @@ async function resolveYouTubeInner(videoId) {
   const elapsed = () => `${((Date.now() - t0) / 1000).toFixed(0)}s`;
   let { data, okResponses, errors } = await queryYoutubeClients(videoId, null);
   let proxyNote = '';
+  let usedProxy = null; // прокси, через который прошёл успешный резолв (для relay)
   const phases = [`direct=${elapsed()}`];
   if (!data && !okResponses.length) {
     // Total bot-check failure (datacenter IP). Try free residential proxies.
@@ -757,6 +774,7 @@ async function resolveYouTubeInner(videoId) {
         okResponses = retry.okResponses;
         errors = retry.errors;
         proxyNote = ` [free-proxy ${proxyRes.url} — OK]`;
+        usedProxy = proxyRes.url;
       } else {
         workingProxyCache = { at: 0, url: null }; // прокси отвалился в бою
         proxyNote = ` [free-proxy ${proxyRes.url} — retry failed]`;
@@ -779,6 +797,7 @@ async function resolveYouTubeInner(videoId) {
       tokens.set(token, {
         videoUrl: dual.videoUrl,
         audioUrl: dual.audioUrl,
+        proxy: usedProxy,
         createdAt: Date.now(),
         lastUsed: Date.now(),
       });
@@ -800,7 +819,7 @@ async function resolveYouTubeInner(videoId) {
       const sourceUrl = `https://www.youtube.com/watch?v=${videoId}`;
       if (piped.kind === 'mp4') {
         const token = newToken();
-        tokens.set(token, { direct: piped.directUrl, createdAt: Date.now(), lastUsed: Date.now() });
+        tokens.set(token, { direct: piped.directUrl, proxy: usedProxy, createdAt: Date.now(), lastUsed: Date.now() });
         return {
           kind: 'youtube',
           format: 'mp4',
@@ -810,7 +829,7 @@ async function resolveYouTubeInner(videoId) {
           proxyUrl: `/api/hls/${token}/stream.mp4`,
         };
       }
-      const { token } = await createHlsEntry(piped.manifest, 'https://www.youtube.com/');
+      const { token } = await createHlsEntry(piped.manifest, 'https://www.youtube.com/', usedProxy);
       return {
         kind: 'youtube',
         format: 'hls',
@@ -832,7 +851,7 @@ async function resolveYouTubeInner(videoId) {
   const title = (data.videoDetails && data.videoDetails.title) || videoId;
 
   // Verify + pre-parse the master playlist so the token is ready immediately.
-  const { token } = await createHlsEntry(manifest, 'https://www.youtube.com/');
+  const { token } = await createHlsEntry(manifest, 'https://www.youtube.com/', usedProxy);
 
   return {
     kind: 'youtube',
@@ -1133,7 +1152,8 @@ function createHlsProxyRouter() {
     const entry = touch(req.params.token);
     if (!entry || !entry.direct) return res.status(404).send('Unknown or expired stream token');
     try {
-      const upstream = await fetchUpstreamRetry(entry.direct, { range: req.headers.range, ua: UA });
+      const dispatcher = entry.proxy ? proxyDispatcherFor(entry.proxy) : null;
+      const upstream = await fetchUpstreamRetry(entry.direct, { range: req.headers.range, ua: UA, viaProxy: !!dispatcher, dispatcher });
       await relayUpstream(upstream, res);
     } catch (err) {
       if (!res.headersSent) res.status(502).json({ error: `stream fetch failed: ${err.message}` });
@@ -1148,7 +1168,8 @@ function createHlsProxyRouter() {
     const url = entry && pickUrl(entry);
     if (!url) return res.status(404).send('Unknown or expired stream token');
     try {
-      const upstream = await fetchUpstreamRetry(url, { range: req.headers.range, ua: UA });
+      const dispatcher = entry.proxy ? proxyDispatcherFor(entry.proxy) : null;
+      const upstream = await fetchUpstreamRetry(url, { range: req.headers.range, ua: UA, viaProxy: !!dispatcher, dispatcher });
       await relayUpstream(upstream, res);
     } catch (err) {
       if (!res.headersSent) res.status(502).json({ error: `stream fetch failed: ${err.message}` });
@@ -1183,7 +1204,8 @@ function createHlsProxyRouter() {
     const abs = entry.variants[idx];
     if (!abs) return res.status(404).send('Unknown variant');
     try {
-      const up = await fetchUpstreamRetry(abs, { ua: entry.ua || UA, referer: entry.upstreamMaster });
+      const dispatcher = entry.proxy ? proxyDispatcherFor(entry.proxy) : null;
+      const up = await fetchUpstreamRetry(abs, { ua: entry.ua || UA, referer: entry.upstreamMaster, viaProxy: !!dispatcher, dispatcher });
       if (!up.ok) throw new Error(`upstream ${up.status}`);
       const text = await up.text();
       const rewritten = rewriteVariantPlaylist(text, abs, req.params.token, entry);
@@ -1203,10 +1225,13 @@ function createHlsProxyRouter() {
     else if (kind === 'k') abs = [...entry.keys.keys()].find((k) => entry.keys.get(k) === name);
     if (!abs) return res.status(404).send('Unknown segment');
     try {
+      const dispatcher = entry.proxy ? proxyDispatcherFor(entry.proxy) : null;
       const upstream = await fetchUpstreamRetry(abs, {
         range: req.headers.range,
         referer: entry.upstreamMaster,
         ua: entry.ua || UA,
+        viaProxy: !!dispatcher,
+        dispatcher,
       });
       await relayUpstream(upstream, res);
     } catch (err) {
