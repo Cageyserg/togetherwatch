@@ -1633,6 +1633,10 @@ function renderStreamStatus(stream) {
     // Refresh страницы с ?room=CODE: имя для комнаты уже известно —
     // автоподключение без показа лобби. hostToken (если мы создатель)
     // connectSocket подхватит из sessionStorage — сервер вернёт isHost=true.
+    // Восстанавливаем токен в S.hostToken: от него зависят панели хоста
+    // (uploadPanel.visible = !S.hostToken), иначе хост после перезагрузки
+    // останется без панели загрузки.
+    try { S.hostToken = sessionStorage.getItem(`tw_hostToken_${room}`) || null; } catch { /* приватный режим */ }
     S.autoConnecting = true;
     S.roomId = room;
     roomCodeEl.textContent = room;

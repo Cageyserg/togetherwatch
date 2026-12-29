@@ -619,6 +619,11 @@ io.on('connection', (socket) => {
     // Last participant gone → schedule deletion after the grace period so a
     // reload/rejoin by code can reuse the room (see scheduleRoomDestroy).
     if (room.participants.size === 0) {
+      // Освобождаем слот хоста: room.host указывал на уже мёртвый socket.id, и
+      // повторный вход создателя с hostToken не проходил ни promotion в
+      // 'room:join' (!room.host), ни claim при загрузке видео. После очистки
+      // хост после перезагрузки страницы снова становится хостом.
+      room.host = null;
       scheduleRoomDestroy(room);
       return;
     }
