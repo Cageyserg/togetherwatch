@@ -707,6 +707,7 @@ async function queryYoutubeClients(videoId, dispatcher) {
 
 async function resolveYouTube(videoId) {
   let { data, okResponses, errors } = await queryYoutubeClients(videoId, null);
+  let proxyNote = '';
   if (!data && !okResponses.length) {
     // Total bot-check failure (datacenter IP). Try free residential proxies.
     const proxyUrl = await findWorkingFreeProxy(videoId);
@@ -717,10 +718,15 @@ async function resolveYouTube(videoId) {
         data = retry.data;
         okResponses = retry.okResponses;
         errors = retry.errors;
+        proxyNote = ` [free-proxy ${proxyUrl} — OK]`;
       } else {
         workingProxyCache = { at: 0, url: null }; // прокси отвалился в бою
+        proxyNote = ` [free-proxy ${proxyUrl} — retry failed]`;
         errors = retry.errors.length ? retry.errors : errors;
       }
+    } else {
+      const list = await fetchFreeProxyLists();
+      proxyNote = list.length ? ' [free-proxy: ни один кандидат не прошёл]' : ' [free-proxy: списки пусты]';
     }
   }
   if (!data) {
@@ -775,7 +781,7 @@ async function resolveYouTube(videoId) {
       };
     }
     errors.push(...piped.errors);
-    throw new Error(`YouTube недоступен (${errors.join('; ')})`);
+    throw new Error(`YouTube недоступен${proxyNote} (${errors.join('; ')})`);
   }
 
   const manifest = data.streamingData.hlsManifestUrl;
