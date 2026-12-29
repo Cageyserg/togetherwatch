@@ -139,6 +139,8 @@ const toastsEl = $('toasts');
 const streamPanelEl = $('stream-panel');
 const streamFormEl = $('stream-form');
 const streamUrlEl = $('stream-url');
+const streamEpisodeEl = $('stream-episode');
+const streamDubbingEl = $('stream-dubbing');
 const btnStreamSetEl = $('btn-stream-set');
 const streamStatusEl = $('stream-status');
 
@@ -691,13 +693,17 @@ function setHasVideo(hasVideo, videoInfo, stream) {
   renderHostLabel();
 }
 
-/** Подключить удалённый HLS-поток (YouTube/yummyani через серверный прокси /api/hls). */
+/** Подключить удалённый поток (YouTube/yummyani через серверный прокси /api/hls). */
 function startHlsStream(stream) {
   S.stream = stream;
   S.videoSrcSet = false;
   // Старый src (файл/предыдущий поток) снимаем, чтобы MSE не спорил с ним.
   videoEl.removeAttribute('src');
-  if (window.Hls && Hls.isSupported()) {
+  const isMp4 = stream.format === 'mp4' || /\.mp4(?:$|\?)/.test(stream.proxyUrl || '');
+  if (isMp4) {
+    // Прямой MP4 через same-origin прокси (Piped fallback): нативный <video>.
+    videoEl.src = stream.proxyUrl;
+  } else if (window.Hls && Hls.isSupported()) {
     const hls = new Hls({ lowLatencyMode: false, enableWorker: true });
     hls.on(Hls.Events.ERROR, (_evt, data) => {
       if (data && data.fatal) {
@@ -1477,6 +1483,72 @@ videoEl.addEventListener('error', () => {
 //  поток, сервер резолвит его в HLS и проксирует через /api/hls.
 // =====================================================================
 
+// ---------------------------------------------------------------------
+// Мета ссылки (эпизоды/озвучки yummyani): подтягиваем каталог при вводе
+// ссылки, чтобы хост мог выбрать серию и озвучку до включения потока.
+// ---------------------------------------------------------------------
+
+let streamMetaReqId = 0;
+let streamMetaTimer = null;
+
+/** Заполнить select опциями [{value,label}] + пункт «Авто» (значение ''). */
+function fillStreamSelect(selectEl, options, autoLabel) {
+  selectEl.textContent = '';
+  const auto = document.createElement('option');
+  auto.value = '';
+  auto.textContent = autoLabel;
+  selectEl.appendChild(auto);
+  for (const o of options) {
+    const opt = document.createElement('option');
+    opt.value = o.value;
+    opt.textContent = o.label;
+    selectEl.appendChild(opt);
+  }
+}
+
+/** Запросить /api/media/meta для ссылки и показать селекты серии/озвучки. */
+async function loadStreamMeta(url) {
+  const reqId = ++streamMetaReqId;
+  try {
+    const res = await fetch(`/api/media/meta?url=${encodeURIComponent(url)}`);
+    const meta = await res.json();
+    if (reqId !== streamMetaReqId) return; // пришёл устаревший ответ
+    if (!res.ok || !meta || !Array.isArray(meta.episodes) || !meta.episodes.length) {
+      streamEpisodeEl.hidden = true;
+      streamDubbingEl.hidden = true;
+      return;
+    }
+    // Сервер отдаёт episodes как числа, dubs как [{code,label}].
+    fillStreamSelect(streamEpisodeEl, meta.episodes.map((n) => ({ value: String(n), label: `Серия ${n}` })), 'Серия: авто');
+    streamEpisodeEl.hidden = false;
+    const dubs = Array.isArray(meta.dubs) ? meta.dubs : [];
+    if (dubs.length > 1) {
+      fillStreamSelect(streamDubbingEl, dubs.map((d) => ({ value: d.code, label: d.label })), 'Озвучка: любая');
+      streamDubbingEl.hidden = false;
+    } else {
+      streamDubbingEl.hidden = true;
+    }
+    const firstEp = String(meta.episodes[0]);
+    streamEpisodeEl.value = meta.defaultEpisode ? String(meta.defaultEpisode) : firstEp;
+    if (dubs.length === 1) streamDubbingEl.value = dubs[0].code;
+  } catch {
+    streamEpisodeEl.hidden = true;
+    streamDubbingEl.hidden = true;
+  }
+}
+
+streamUrlEl.addEventListener('input', () => {
+  clearTimeout(streamMetaTimer);
+  const url = streamUrlEl.value.trim();
+  if (!url) {
+    streamMetaReqId++;
+    streamEpisodeEl.hidden = true;
+    streamDubbingEl.hidden = true;
+    return;
+  }
+  streamMetaTimer = setTimeout(() => loadStreamMeta(url), 600);
+});
+
 streamFormEl.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!S.socket || !canControl()) return;
@@ -1484,8 +1556,12 @@ streamFormEl.addEventListener('submit', async (e) => {
   if (!url) { showRoomError('Введите ссылку на видео YouTube или yummyani.'); return; }
   streamStatusEl.textContent = 'Разбираем ссылку…';
   btnStreamSetEl.disabled = true;
+  clearTimeout(streamMetaTimer);
+  const payload = { url };
+  if (!streamEpisodeEl.hidden && streamEpisodeEl.value) payload.episode = Number(streamEpisodeEl.value);
+  if (!streamDubbingEl.hidden && streamDubbingEl.value) payload.dubbingCode = streamDubbingEl.value;
   try {
-    S.socket.emit('control:stream:set', { url });
+    S.socket.emit('control:stream:set', payload);
   } catch {
     streamStatusEl.textContent = '';
     btnStreamSetEl.disabled = false;

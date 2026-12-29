@@ -13,7 +13,7 @@ const sk = io(base, { transports:['websocket'] });
 await new Promise(r=>sk.on('connect', r));
 const joinedEv = await new Promise(r=>{ sk.once('room:joined', r); sk.emit('room:join', { roomId: room.roomId, name:'TestHost', hostToken: room.hostToken }); });
 console.log('JOINED isHost=', joinedEv.isHost, 'hasStream=', joinedEv.hasStream);
-function setStream(url) {
+function setStream(url, extra = {}) {
   return new Promise(r=>{
     const done=(ev)=>{ sk.off('room:event',h1); sk.off('stream:error',h2); sk.off('control:denied',h3); clearTimeout(t); r(ev); };
     const h1=(ev)=>{ if(ev.type==='stream:ready') done(ev); };
@@ -21,7 +21,7 @@ function setStream(url) {
     const h3=(ev)=>done({type:'denied', reason:ev&&ev.reason});
     const t=setTimeout(()=>done({type:'timeout'}), 25000);
     sk.on('room:event', h1); sk.on('stream:error', h2); sk.on('control:denied', h3);
-    sk.emit('control:stream:set', { url });
+    sk.emit('control:stream:set', { url, ...extra });
   });
 }
 async function checkProxyChain(label, proxyUrl) {
@@ -51,6 +51,18 @@ if (ya.stream?.proxyUrl) await checkProxyChain('YA-MANIFEST', ya.stream.proxyUrl
 const yak = await setStream('https://ru.yummyani.me/catalog/item/monolog-farmacevta-3?video_id=1333265');
 console.log('YA-KODIK:', yak.type, yak.stream?.title, yak.message||'');
 if (yak.stream?.proxyUrl) await checkProxyChain('YA-KODIK', yak.stream.proxyUrl);
+// Мета-каталог: список серий и озвучек для селектов клиента.
+const metaRes = await fetch(`${base}/api/media/meta?url=${encodeURIComponent('https://ru.yummyani.me/catalog/item/boevoy-master')}`);
+const meta = await metaRes.json();
+console.log('META:', metaRes.status, 'kind=', meta.kind, 'episodes=', (meta.episodes||[]).length, 'first/last=', (meta.episodes||[])[0], (meta.episodes||[]).slice(-1)[0], 'dubs=', (meta.dubs||[]).length, 'defaultEp=', meta.defaultEpisode);
+console.log('META-DUBS:', JSON.stringify((meta.dubs||[]).slice(0,4)));
+// Явный выбор серии (не первая) + озвучки: должен включиться именно она.
+const lastEp = (meta.episodes||[]).slice(-1)[0];
+if (lastEp) {
+  const ya2 = await setStream('https://ru.yummyani.me/catalog/item/boevoy-master', { episode: lastEp });
+  console.log('YA-EP', lastEp + ':', ya2.type, ya2.stream?.title, ya2.message||'');
+  if (ya2.stream?.proxyUrl) await checkProxyChain('YA-EP', ya2.stream.proxyUrl);
+}
 sk.emit('sync:request');
 const snap = await Promise.race([ new Promise(r=>sk.once('room:state', r)), wait(3000).then(()=>null) ]);
 console.log('SNAP', snap ? ('hasStream='+snap.hasStream+' title='+(snap.stream&&snap.stream.title)) : 'no-state');

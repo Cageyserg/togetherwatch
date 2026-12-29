@@ -859,6 +859,14 @@ input[type="file"].sr-only-file {
 .chat-form input { flex: 1; min-width: 0; }
 .chat-form button { flex-shrink: 0; }
 
+/* Форма потока: ссылка + селекты серии/озвучки в одну строку (селекторы скрыты,
+   пока нет данных meta; [hidden] перебивает display:fence ниже). */
+.stream-form { display: flex; gap: .45rem; flex-wrap: wrap; align-items: center; }
+.stream-form input[type="url"] { flex: 1 1 260px; min-width: 0; }
+.stream-form select { flex: 0 1 auto; width: auto; }
+.stream-form select[hidden] { display: none; }
+.stream-form button { flex-shrink: 0; }
+
 /* ---------- Тосты (заход/уход участников) ---------- */
 
 .toasts {

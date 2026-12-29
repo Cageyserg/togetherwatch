@@ -82,6 +82,20 @@ async function fetchJson(url, opts) {
   return res.json();
 }
 
+/** GET with a few retries on connection-level failures (flaky CDN edges). */
+async function fetchUpstreamRetry(url, opts = {}, attempts = 3) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await fetchUpstream(url, opts);
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts - 1) await new Promise((r) => setTimeout(r, 250 * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
 /** Strip query strings from URLs before they reach user-facing errors. */
 function redact(url) {
   try {
@@ -467,7 +481,57 @@ const YT_CLIENTS = [
   { clientName: 'IOS', clientVersion: '21.03.1', deviceModel: 'iPhone14,3' },
   { clientName: 'ANDROID', clientVersion: '20.10.38', androidClientPackageName: 'com.google.android.youtube' },
   { clientName: 'MWEB', clientVersion: '2.20240718.01.00' },
+  { clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', clientVersion: '2.0' },
 ];
+
+// Public Piped instances as a last resort: they run their own InnerTube calls
+// from their servers, so a bot-checked render IP still gets streams back.
+const PIPED_INSTANCES = [
+  'https://api.piped.private.coffee',
+  'https://pipedapi.kavin.rocks',
+  'https://pipedapi.toknow.one',
+];
+
+/** Try public Piped instances for a videoId; returns {kind,manifest|directUrl,…}
+ *  or { errors: string[] } when every instance failed. */
+async function resolveYouTubeViaPiped(videoId) {
+  const errors = [];
+  for (const base of PIPED_INSTANCES) {
+    try {
+      const data = await fetchJson(`${base}/streams/${videoId}`, { ua: UA });
+      const durationMs = Number(data.duration) > 0 ? Number(data.duration) * 1000 : 0;
+      const hls = typeof data.hls === 'string' ? data.hls.trim() : '';
+      if (hls) return { kind: 'hls', manifest: hls, title: data.title || videoId, durationMs };
+      const mp4 = (data.videoStreams || []).find((s) =>
+        String(s.mimeType || '').startsWith('video/mp4') &&
+        !/lbry/i.test(String(s.url || '')) && s.url
+      );
+      if (mp4) return { kind: 'mp4', directUrl: mp4.url, title: data.title || videoId, durationMs };
+      errors.push(`${base}: нет доступных потоков`);
+    } catch (err) {
+      errors.push(`${base}: ${err.message}`);
+    }
+  }
+  return { errors };
+}
+
+/** Fetch + pre-parse an upstream master playlist and register its token. */
+async function createHlsEntry(manifestUrl, referer) {
+  const masterText = await fetchText(manifestUrl, { referer });
+  const token = newToken();
+  const entry = {
+    upstreamMaster: manifestUrl,
+    masterText,
+    variants: [],
+    segments: new Map(),
+    keys: new Map(),
+    createdAt: Date.now(),
+    lastUsed: Date.now(),
+  };
+  tokens.set(token, entry);
+  rewriteMasterPlaylist(masterText, manifestUrl, token, entry);
+  return { token, entry };
+}
 
 async function resolveYouTube(videoId) {
   const errors = [];
@@ -498,7 +562,37 @@ async function resolveYouTube(videoId) {
       errors.push(`${client.clientName}: ${err.message}`);
     }
   }
-  if (!data) throw new Error(`YouTube недоступен (${errors.join('; ')})`);
+  if (!data) {
+    // Every InnerTube client family got bot-checked — fall back to public Piped
+    // instances, which resolve streams from their own servers.
+    const piped = await resolveYouTubeViaPiped(videoId);
+    if (!piped.errors) {
+      const sourceUrl = `https://www.youtube.com/watch?v=${videoId}`;
+      if (piped.kind === 'mp4') {
+        const token = newToken();
+        tokens.set(token, { direct: piped.directUrl, createdAt: Date.now(), lastUsed: Date.now() });
+        return {
+          kind: 'youtube',
+          format: 'mp4',
+          title: piped.title,
+          durationMs: piped.durationMs,
+          sourceUrl,
+          proxyUrl: `/api/hls/${token}/stream.mp4`,
+        };
+      }
+      const { token } = await createHlsEntry(piped.manifest, 'https://www.youtube.com/');
+      return {
+        kind: 'youtube',
+        format: 'hls',
+        title: piped.title,
+        durationMs: piped.durationMs,
+        sourceUrl,
+        proxyUrl: `/api/hls/${token}/master.m3u8`,
+      };
+    }
+    errors.push(...piped.errors);
+    throw new Error(`YouTube недоступен (${errors.join('; ')})`);
+  }
 
   const manifest = data.streamingData.hlsManifestUrl;
   if (!manifest) {
@@ -507,22 +601,11 @@ async function resolveYouTube(videoId) {
   const title = (data.videoDetails && data.videoDetails.title) || videoId;
 
   // Verify + pre-parse the master playlist so the token is ready immediately.
-  const masterText = await fetchText(manifest, { referer: 'https://www.youtube.com/' });
-  const token = newToken();
-  const entry = {
-    upstreamMaster: manifest,
-    masterText,
-    variants: [],
-    segments: new Map(),
-    keys: new Map(),
-    createdAt: Date.now(),
-    lastUsed: Date.now(),
-  };
-  tokens.set(token, entry);
-  rewriteMasterPlaylist(masterText, manifest, token, entry);
+  const { token } = await createHlsEntry(manifest, 'https://www.youtube.com/');
 
   return {
     kind: 'youtube',
+    format: 'hls',
     title,
     durationMs: Number(data.videoDetails && data.videoDetails.lengthSeconds) > 0
       ? Number(data.videoDetails.lengthSeconds) * 1000
@@ -532,10 +615,96 @@ async function resolveYouTube(videoId) {
   };
 }
 
-async function resolveYummyani(info) {
+/** Composite dubbing code used by the client's «Озвучка» select (stable string). */
+function dubCompositeCode(it) {
+  return `${String(it.voiceType || '')}||${String(it.voiceStudio || '')}`.toLowerCase();
+}
+
+function dubLabel(it) {
+  const t = String(it.voiceType || '').trim();
+  const s = String(it.voiceStudio || '').trim();
+  if (t && s) return `${t} — ${s}`;
+  return t || s || 'Без озвучки';
+}
+
+/**
+ * Episode/dubbing catalogue for a yummyani link, so the client can offer
+ * «Серия» and «Озвучка» selects. Returns null for non-yummyani links (and
+ * {kind:'youtube'} when the link is YouTube — no choices there).
+ */
+async function getYummyaniMeta(raw) {
+  const ani = parseYummyaniUrl(raw);
+  if (!ani) {
+    if (parseYouTubeUrl(raw)) return { kind: 'youtube', episodes: [], dubs: [] };
+    return null;
+  }
+
+  let shikimoriId = ani.shikimoriId;
+  let animeId = null;
+  let title = null;
+  if (!shikimoriId && ani.slug) {
+    const meta = await fetchJson(`https://api.yani.tv/anime/${encodeURIComponent(ani.slug)}`, { headers: YANI_HEADERS });
+    const resp = (meta && meta.response) || {};
+    shikimoriId = resp.remote_ids && resp.remote_ids.shikimori_id;
+    animeId = resp.anime_id || null;
+    title = resp.title || ani.slug;
+  }
+
+  // CVH playlist path: episodes + voiceovers in one list.
+  if (shikimoriId) {
+    try {
+      const pl = await fetchJson(`https://plapi.cdnvideohub.com/api/v1/player/sv/playlist?pub=745&id=${encodeURIComponent(shikimoriId)}&aggr=mali&lang=ru`);
+      const items = (pl && Array.isArray(pl.items) ? pl.items : []).filter((it) => it && Number(it.episode) > 0);
+      if (items.length) {
+        const episodes = [...new Set(items.map((it) => Number(it.episode)))].sort((a, b) => a - b);
+        const seen = new Map();
+        for (const it of items) {
+          const code = dubCompositeCode(it);
+          if (!seen.has(code)) seen.set(code, { code, label: dubLabel(it) });
+        }
+        return {
+          kind: 'yummyani',
+          title: (pl && pl.titleName) || title || ani.slug,
+          episodes,
+          dubs: [...seen.values()],
+          defaultEpisode: ani.episode || episodes[0],
+          dubbingSource: 'cvh',
+        };
+      }
+    } catch {
+      // fall through to the yummyani videos list
+    }
+  }
+
+  // Videos-list path (Kodik/Alloha players): episodes from `number`, dubs from data.dubbing.
+  if (!animeId) throw new Error('yummyani: не удалось определить список эпизодов для этой ссылки');
+  const vlist = await fetchJson(`https://api.yani.tv/anime/${animeId}/videos`, { headers: YANI_HEADERS });
+  const vids = (vlist && vlist.response) || [];
+  const episodes = [...new Set(vids.map((v) => Number(v.number)).filter((n) => Number.isFinite(n) && n > 0))].sort((a, b) => a - b);
+  const seen = new Map();
+  for (const v of vids) {
+    const d = String((v.data && v.data.dubbing) || '').trim();
+    if (!d) continue;
+    const key = d.toLowerCase();
+    if (!seen.has(key)) seen.set(key, { code: d, label: d });
+  }
+  return {
+    kind: 'yummyani',
+    title: title || ani.slug,
+    episodes,
+    dubs: [...seen.values()],
+    defaultEpisode: ani.episode || episodes[0],
+    dubbingSource: 'yani',
+  };
+}
+
+async function resolveYummyani(info, opts = {}) {
   let shikimoriId = info.shikimoriId;
   let title = null;
-  let episode = info.episode;
+  // Explicit episode/dubbing from the client's selects win over URL query params.
+  const optEpisode = Number(opts.episode) > 0 ? Number(opts.episode) : null;
+  const optDubCode = typeof opts.dubbingCode === 'string' ? opts.dubbingCode.trim().toLowerCase() : '';
+  let episode = optEpisode != null ? optEpisode : info.episode;
   let dubbingCode = info.dubbingCode;
 
   let animeId = null; // numeric yummyani anime id (needed for videos-list fallback)
@@ -567,9 +736,9 @@ async function resolveYummyani(info) {
       try {
         const iu = new URL(hit.iframe_url);
         const ep = Number(iu.searchParams.get('episode') || '');
-        if (Number.isFinite(ep) && ep > 0) episode = ep;
+        if (optEpisode == null && Number.isFinite(ep) && ep > 0) episode = ep;
         const dc = iu.searchParams.get('dubbing_code');
-        if (dc) dubbingCode = decodeURIComponent(dc).trim();
+        if (dc && !optDubCode) dubbingCode = decodeURIComponent(dc).trim();
       } catch {
         // iframe_url unparsable — keep whatever the URL query gave us
       }
@@ -612,17 +781,20 @@ async function resolveYummyani(info) {
     throw new Error('yummyani: нет ни одного озвучения для этого эпизода');
   }
 
-  // Pick the episode's voice: match dubbing code against voiceType/voiceStudio,
-  // else fall back to the first item of the requested episode (or overall first).
+  // Pick the episode's voice: an explicit dubbing code from the client's select
+  // matches voiceType/voiceStudio exactly, else fuzzy code match, else first.
   let pool = items;
   if (episode) {
     const byEpisode = items.filter((it) => Number(it.episode) === episode);
     if (byEpisode.length) pool = byEpisode;
   }
   let chosen = pool[0];
-  if (dubbingCode) {
-    const code = dubbingCode.toLowerCase();
+  if (optDubCode || dubbingCode) {
+    const code = optDubCode || String(dubbingCode).toLowerCase();
     const match = pool.find((it) =>
+      dubCompositeCode(it) === code ||
+      String(it.voiceType || '').toLowerCase() === code ||
+      String(it.voiceStudio || '').toLowerCase() === code ||
       String(it.voiceType || '').toLowerCase().includes(code) ||
       String(it.voiceStudio || '').toLowerCase().includes(code)
     );
@@ -641,16 +813,21 @@ async function resolveYummyani(info) {
   const hlsUrl = video.sources && video.sources.hlsUrl;
   if (!hlsUrl) throw new Error('yummyani: HLS-поток не найден для этого эпизода');
 
-  // CVH edge hosts flake on connect (observed connect timeouts to *.okcdn.ru);
-  // one retry smooths over transient failures.
+  // CVH edge hosts flake on connect (observed connect timeouts to *.okcdn.ru,
+  // sometimes across many consecutive attempts — same URL succeeds moments
+  // later). Retry with growing backoff so a transient bad edge route does not
+  // kill the whole resolve.
   let masterText = null;
   let lastErr = null;
-  for (let attempt = 0; attempt < 2 && masterText === null; attempt++) {
+  const MASTER_ATTEMPTS = 4;
+  for (let attempt = 0; attempt < MASTER_ATTEMPTS && masterText === null; attempt++) {
     try {
       masterText = await fetchText(hlsUrl, CVH_HEADERS);
     } catch (err) {
       lastErr = err;
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 500));
+      if (attempt < MASTER_ATTEMPTS - 1) {
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      }
     }
   }
   if (masterText === null) throw new Error(`yummyani: HLS-поток недоступен (${lastErr && lastErr.message})`);
@@ -678,14 +855,15 @@ async function resolveYummyani(info) {
 }
 
 /**
- * Resolve any supported link to a proxied HLS stream.
+ * Resolve any supported link to a proxied HLS stream (or direct MP4).
+ * opts: { episode, dubbingCode } — explicit choices from the client's selects.
  * Throws Error with a user-facing Russian message on failure.
  */
-async function resolveMediaUrl(raw) {
+async function resolveMediaUrl(raw, opts = {}) {
   const ytId = parseYouTubeUrl(raw);
   if (ytId) return resolveYouTube(ytId);
   const ani = parseYummyaniUrl(raw);
-  if (ani) return resolveYummyani(ani);
+  if (ani) return resolveYummyani(ani, opts);
   throw new Error('Не поддерживаемая ссылка. Допустимы YouTube (watch/youtu.be/shorts) и ru.yummyani.me.');
 }
 
@@ -693,9 +871,44 @@ async function resolveMediaUrl(raw) {
 /* HTTP proxy router                                                   */
 /* ------------------------------------------------------------------ */
 
-/** Express router serving /api/hls/:token/{master.m3u8, v/:n.m3u8, s|k/:name}. */
+/** Relay an upstream fetch result into the Express response (Range + backpressure). */
+async function relayUpstream(upstream, res) {
+  const headers = {};
+  for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
+    const v = upstream.headers.get(h);
+    if (v) headers[h] = v;
+  }
+  res.status(upstream.status);
+  res.set(headers);
+  if (!upstream.body) return res.end();
+  // Node fetch body is a web ReadableStream; pump it into the Express response.
+  const reader = upstream.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!res.write(Buffer.from(value))) {
+      await new Promise((r) => res.once('drain', r));
+    }
+  }
+  res.end();
+}
+
+/** Express router serving /api/hls/:token/{master.m3u8, stream.mp4, v/:n.m3u8, s|k/:name}. */
 function createHlsProxyRouter() {
   const router = express.Router();
+
+  // Direct MP4 passthrough (Piped fallback when YouTube has no HLS manifest).
+  router.get('/:token/stream.mp4', async (req, res) => {
+    const entry = touch(req.params.token);
+    if (!entry || !entry.direct) return res.status(404).send('Unknown or expired stream token');
+    try {
+      const upstream = await fetchUpstreamRetry(entry.direct, { range: req.headers.range, ua: UA });
+      await relayUpstream(upstream, res);
+    } catch (err) {
+      if (!res.headersSent) res.status(502).json({ error: `stream fetch failed: ${err.message}` });
+      else res.end();
+    }
+  });
 
   // Master playlist: cached at resolve time, rewritten on every request so the
   // token mapping stays stable even if the client asks again.
@@ -722,7 +935,9 @@ function createHlsProxyRouter() {
     const abs = entry.variants[idx];
     if (!abs) return res.status(404).send('Unknown variant');
     try {
-      const text = await fetchText(abs, { ua: entry.ua || UA, referer: entry.upstreamMaster });
+      const up = await fetchUpstreamRetry(abs, { ua: entry.ua || UA, referer: entry.upstreamMaster });
+      if (!up.ok) throw new Error(`upstream ${up.status}`);
+      const text = await up.text();
       const rewritten = rewriteVariantPlaylist(text, abs, req.params.token, entry);
       res.type('application/vnd.apple.mpegurl').send(rewritten);
     } catch (err) {
@@ -740,36 +955,12 @@ function createHlsProxyRouter() {
     else if (kind === 'k') abs = [...entry.keys.keys()].find((k) => entry.keys.get(k) === name);
     if (!abs) return res.status(404).send('Unknown segment');
     try {
-      const upstream = await fetchUpstream(abs, {
+      const upstream = await fetchUpstreamRetry(abs, {
         range: req.headers.range,
         referer: entry.upstreamMaster,
         ua: entry.ua || UA,
       });
-      const headers = {};
-      for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
-        const v = upstream.headers.get(h);
-        if (v) headers[h] = v;
-      }
-      res.status(upstream.status);
-      res.set(headers);
-      if (!upstream.body) return res.end();
-      // Node fetch body is a web ReadableStream; pump it into the Express response.
-      const reader = upstream.body.getReader();
-      const pump = async () => {
-        try {
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (!res.write(Buffer.from(value))) {
-              await new Promise((r) => res.once('drain', r));
-            }
-          }
-          res.end();
-        } catch {
-          res.end();
-        }
-      };
-      pump();
+      await relayUpstream(upstream, res);
     } catch (err) {
       if (!res.headersSent) res.status(502).json({ error: `segment fetch failed: ${err.message}` });
       else res.end();
@@ -781,6 +972,7 @@ function createHlsProxyRouter() {
 
 module.exports = {
   resolveMediaUrl,
+  getYummyaniMeta,
   createHlsProxyRouter,
   // Pure helpers exported for unit tests:
   parseYouTubeUrl,

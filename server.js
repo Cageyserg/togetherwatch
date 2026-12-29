@@ -16,7 +16,7 @@ const http = require('http');
 const express = require('express');
 const multer = require('multer');
 const { Server } = require('socket.io');
-const { resolveMediaUrl, createHlsProxyRouter } = require('./media');
+const { resolveMediaUrl, getYummyaniMeta, createHlsProxyRouter } = require('./media');
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT = __dirname;
@@ -210,6 +210,7 @@ function videoMeta(v) {
 function streamMeta(s) {
   return {
     kind: s.kind,
+    format: s.format || 'hls',
     title: s.title,
     durationMs: s.durationMs || 0,
     proxyUrl: s.proxyUrl,
@@ -361,6 +362,20 @@ app.get('/api/rooms/:id', (req, res) => {
   const room = findRoom(req.params.id);
   if (!room) return res.status(404).json({ error: 'Room not found' });
   res.json(roomInfo(room));
+});
+
+// Episode/dubbing catalogue for a media link (yummyani), so the client can
+// offer «Серия» / «Озвучка» selects before enabling a stream.
+app.get('/api/media/meta', rateLimit(20), async (req, res) => {
+  const url = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  if (!url) return res.status(400).json({ error: 'Нет ссылки' });
+  try {
+    const meta = await getYummyaniMeta(url);
+    if (!meta) return res.status(400).json({ error: 'Не поддерживаемая ссылка' });
+    res.json(meta);
+  } catch (err) {
+    res.status(422).json({ error: err.message || 'Не удалось получить список эпизодов' });
+  }
 });
 
 // Upload a video (multipart field "file", plus hostToken to claim host).
@@ -808,9 +823,15 @@ io.on('connection', (socket) => {
       socket.emit('stream:error', { message: 'Нет ссылки' });
       return;
     }
+    // Explicit episode/dubbing choices from the client's selects (yummyani only).
+    const opts = {};
+    if (payload && Number(payload.episode) > 0) opts.episode = Number(payload.episode);
+    if (payload && typeof payload.dubbingCode === 'string' && payload.dubbingCode.trim()) {
+      opts.dubbingCode = payload.dubbingCode.trim();
+    }
     let stream;
     try {
-      stream = streamMeta(await resolveMediaUrl(url));
+      stream = streamMeta(await resolveMediaUrl(url, opts));
     } catch (err) {
       socket.emit('stream:error', { message: err.message || 'Не удалось разобрать ссылку' });
       return;
