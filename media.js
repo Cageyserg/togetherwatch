@@ -698,7 +698,11 @@ async function queryYoutubeClients(videoId, dispatcher) {
         data = resp;
         break;
       }
-      if (status === 'OK' && resp.streamingData) okResponses.push(resp);
+      if (status === 'OK' && resp.streamingData) {
+        okResponses.push(resp);
+        // Dual-capable response found — no need to query the remaining clients.
+        if (pickAdaptiveStreams(resp)) break;
+      }
       errors.push(`${client.clientName}: ${(resp && resp.playabilityStatus && resp.playabilityStatus.reason) || status || 'HLS-поток не найден'}`);
     } catch (err) {
       errors.push(`${client.clientName}: ${err.message}`);

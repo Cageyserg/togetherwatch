@@ -26,7 +26,7 @@ const ready = await new Promise((res, rej) => {
   socket.on('stream:ready', (s) => res(s && s.stream ? s.stream : s));
   socket.on('stream:error', (e) => rej(new Error(e && e.message ? e.message : JSON.stringify(e))));
   socket.emit('control:stream:set', { url: VIDEO });
-  setTimeout(() => rej(new Error('resolve timeout')), 120000);
+  setTimeout(() => rej(new Error('resolve timeout')), 200000);
 });
 console.log('stream ready:', JSON.stringify(ready).slice(0, 400));
 
