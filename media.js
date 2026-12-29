@@ -87,8 +87,9 @@ async function fetchUpstream(url, opts = {}) {
   };
   // Node's global fetch rejects a dispatcher option; undici's own fetch
   // honours it (ProxyAgent = HTTP CONNECT tunnel, works for socks5-less http).
-  if (opts.viaProxy && ytProxyDispatcher) {
-    return undiciFetch(url, { ...init, dispatcher: ytProxyDispatcher });
+  const dispatcher = opts.dispatcher || ytProxyDispatcher;
+  if (opts.viaProxy && dispatcher) {
+    return undiciFetch(url, { ...init, dispatcher });
   }
   return fetch(url, init);
 }
@@ -584,7 +585,91 @@ async function createHlsEntry(manifestUrl, referer) {
   return { token, entry };
 }
 
-async function resolveYouTube(videoId) {
+// ── Free-proxy fallback ──────────────────────────────────────────────
+// YouTube bot-checks datacenter IPs (every InnerTube client → 403 / LOGIN_
+// REQUIRED). Public free proxy lists occasionally contain residential/mobile
+// IPs that pass the check. On total failure we fetch fresh lists, test
+// candidates in parallel against youtubei, and reuse the first working one
+// until it dies. Video bytes never flow through the proxy — only metadata.
+
+const FREE_PROXY_LISTS = [
+  'https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=all',
+  'https://raw.githubusercontent.com/FusionProxies/free-proxy-list/main/proxies/http.txt',
+];
+const FREE_PROXY_LIST_TTL_MS = 30 * 60 * 1000;
+const PROXY_TEST_TIMEOUT_MS = 6_000;
+const PROXY_MAX_CANDIDATES = 80;
+let freeProxyListsCache = { at: 0, items: [] };
+let workingProxyCache = { at: 0, url: null };
+
+async function fetchFreeProxyLists() {
+  if (Date.now() - freeProxyListsCache.at < FREE_PROXY_LIST_TTL_MS && freeProxyListsCache.items.length) {
+    return freeProxyListsCache.items;
+  }
+  const items = [];
+  const seen = new Set();
+  await Promise.all(FREE_PROXY_LISTS.map(async (u) => {
+    try {
+      const res = await fetchUpstream(u, { ua: UA });
+      if (!res.ok) return;
+      const text = await res.text();
+      for (const line of text.split('\n')) {
+        const m = line.trim().match(/^(\d{1,3}(?:\.\d{1,3}){3}:\d{1,5})$/);
+        if (m && !seen.has(m[1])) {
+          seen.add(m[1]);
+          items.push(m[1]);
+        }
+      }
+    } catch { /* one dead list source must not block the others */ }
+  }));
+  freeProxyListsCache = { at: Date.now(), items };
+  return items;
+}
+
+/** True when the proxy reaches youtubei without a bot-check and gets streams. */
+async function proxyPassesYoutube(proxyUrl, videoId) {
+  try {
+    const { ProxyAgent } = require('undici');
+    const res = await undiciFetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'user-agent': UA },
+      body: JSON.stringify({
+        context: { client: { hl: 'ru', gl: 'RU', ...YT_CLIENTS[1] } },
+        videoId,
+      }),
+      dispatcher: new ProxyAgent(`http://${proxyUrl}`),
+      signal: AbortSignal.timeout(PROXY_TEST_TIMEOUT_MS),
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    const status = data && data.playabilityStatus && data.playabilityStatus.status;
+    return status === 'OK' && !!data.streamingData;
+  } catch {
+    return false;
+  }
+}
+
+/** First free proxy that passes the youtubei bot-check, cached while alive. */
+async function findWorkingFreeProxy(videoId) {
+  if (Date.now() - workingProxyCache.at < FREE_PROXY_LIST_TTL_MS && workingProxyCache.url) {
+    return workingProxyCache.url;
+  }
+  const list = await fetchFreeProxyLists();
+  if (!list.length) return null;
+  const step = Math.max(1, Math.floor(list.length / PROXY_MAX_CANDIDATES));
+  const candidates = list.filter((_, i) => i % step === 0).slice(0, PROXY_MAX_CANDIDATES);
+  const results = await Promise.all(candidates.map((p) => proxyPassesYoutube(p, videoId)));
+  for (let i = 0; i < candidates.length; i += 1) {
+    if (results[i]) {
+      workingProxyCache = { at: Date.now(), url: candidates[i] };
+      return candidates[i];
+    }
+  }
+  return null;
+}
+
+/** One pass over all InnerTube clients; `dispatcher` routes via a free proxy. */
+async function queryYoutubeClients(videoId, dispatcher) {
   const errors = [];
   let data = null;
   const okResponses = []; // OK-ответы без HLS — кандидат на dual-поток
@@ -594,6 +679,7 @@ async function resolveYouTube(videoId) {
         method: 'POST',
         ua: UA,
         viaProxy: true,
+        dispatcher,
         body: JSON.stringify({
           context: {
             client: {
@@ -614,6 +700,27 @@ async function resolveYouTube(videoId) {
       errors.push(`${client.clientName}: ${(resp && resp.playabilityStatus && resp.playabilityStatus.reason) || status || 'HLS-поток не найден'}`);
     } catch (err) {
       errors.push(`${client.clientName}: ${err.message}`);
+    }
+  }
+  return { data, okResponses, errors };
+}
+
+async function resolveYouTube(videoId) {
+  let { data, okResponses, errors } = await queryYoutubeClients(videoId, null);
+  if (!data && !okResponses.length) {
+    // Total bot-check failure (datacenter IP). Try free residential proxies.
+    const proxyUrl = await findWorkingFreeProxy(videoId);
+    if (proxyUrl) {
+      const { ProxyAgent } = require('undici');
+      const retry = await queryYoutubeClients(videoId, new ProxyAgent(`http://${proxyUrl}`));
+      if (retry.data || retry.okResponses.length) {
+        data = retry.data;
+        okResponses = retry.okResponses;
+        errors = retry.errors;
+      } else {
+        workingProxyCache = { at: 0, url: null }; // прокси отвалился в бою
+        errors = retry.errors.length ? retry.errors : errors;
+      }
     }
   }
   if (!data) {
