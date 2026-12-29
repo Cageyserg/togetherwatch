@@ -726,14 +726,29 @@ async function queryYoutubeClients(videoId, dispatcher) {
   return { data, okResponses, errors };
 }
 
+// Overall hard cap for the whole YouTube resolve chain: every phase already
+// has its own budget, but an unbounded hang (DNS blackhole, stuck body read)
+// must still surface as stream:error well before the client's 200s timeout.
+const RESOLVE_BUDGET_MS = 165_000;
+
 async function resolveYouTube(videoId) {
+  const cap = new Promise((_, rej) => {
+    const t = setTimeout(() => rej(new Error('YouTube: исчерпан общий лимит разбора (165s)')), RESOLVE_BUDGET_MS);
+    if (t.unref) t.unref();
+  });
+  return Promise.race([resolveYouTubeInner(videoId), cap]);
+}
+
+async function resolveYouTubeInner(videoId) {
   const t0 = Date.now();
   const elapsed = () => `${((Date.now() - t0) / 1000).toFixed(0)}s`;
   let { data, okResponses, errors } = await queryYoutubeClients(videoId, null);
   let proxyNote = '';
+  const phases = [`direct=${elapsed()}`];
   if (!data && !okResponses.length) {
     // Total bot-check failure (datacenter IP). Try free residential proxies.
     const proxyRes = await findWorkingFreeProxy(videoId);
+    phases.push(`proxyScan=${elapsed()}`);
     if (proxyRes.url) {
       const { ProxyAgent } = require('undici');
       const retry = await queryYoutubeClients(videoId, new ProxyAgent(`http://${proxyRes.url}`));
@@ -752,6 +767,7 @@ async function resolveYouTube(videoId) {
     } else {
       proxyNote = ` [free-proxy: 0/${proxyRes.tried} кандидатов прошли YouTube-чек]`;
     }
+    phases.push(`retry=${elapsed()}`);
   }
   if (!data) {
     // YouTube больше не отдаёт HLS/DASH для обычных VOD-видео: InnerTube
@@ -805,7 +821,8 @@ async function resolveYouTube(videoId) {
       };
     }
     errors.push(...piped.errors);
-    throw new Error(`YouTube недоступен${proxyNote} (t=${elapsed()}; ${errors.join('; ')})`);
+    phases.push(`piped=${elapsed()}`);
+    throw new Error(`YouTube недоступен${proxyNote} (t=${elapsed()}; фазы: ${phases.join(' ')}; ${errors.join('; ')})`);
   }
 
   const manifest = data.streamingData.hlsManifestUrl;

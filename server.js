@@ -363,7 +363,7 @@ app.post('/api/rooms', rateLimit(10), (req, res) => {
 
 // Health/version probe — lets us verify which build is live without Render API access.
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, rev: 'cdb8c23', startedAt: Math.round(process.uptime()) });
+  res.json({ ok: true, rev: process.env.RENDER_GIT_COMMIT || 'dev', startedAt: Math.round(process.uptime()) });
 });
 
 // Room state.
