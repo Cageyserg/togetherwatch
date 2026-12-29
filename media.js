@@ -677,22 +677,22 @@ async function queryYoutubeClients(videoId, dispatcher) {
   const okResponses = []; // OK-ответы без HLS — кандидат на dual-поток
   for (const client of YT_CLIENTS) {
     try {
-      const resp = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-        method: 'POST',
-        ua: UA,
-        viaProxy: true,
-        dispatcher,
-        body: JSON.stringify({
-          context: {
-            client: {
-              hl: 'ru',
-              gl: 'RU',
-              ...client,
-            },
-          },
-          videoId,
-        }),
+      let resp;
+      const body = JSON.stringify({
+        context: { client: { hl: 'ru', gl: 'RU', ...client } },
+        videoId,
       });
+      try {
+        resp = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+          method: 'POST', ua: UA, viaProxy: true, dispatcher, body,
+        });
+      } catch (err) {
+        // Free proxies are flaky — one retry often lands on a working connection.
+        if (!dispatcher) throw err;
+        resp = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+          method: 'POST', ua: UA, viaProxy: true, dispatcher, body,
+        });
+      }
       const status = resp && resp.playabilityStatus && resp.playabilityStatus.status;
       if (status === 'OK' && resp.streamingData && resp.streamingData.hlsManifestUrl) {
         data = resp;
