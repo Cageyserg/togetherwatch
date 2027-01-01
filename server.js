@@ -607,6 +607,13 @@ function transferToFirstRemaining(room) {
 io.on('connection', (socket) => {
   let roomId = null;
 
+  // Клиентская ping-метрика RTT (индикатор в шапке комнаты): мгновенный pong
+  // с исходным timestamp клиента. Отдельная пара событий — существующая
+  // socket.io-логика синхронизации не затронута.
+  socket.on('client:ping', (sentAt) => {
+    socket.emit('client:pong', sentAt);
+  });
+
   socket.on('disconnect', () => {
     if (!roomId) return;
     const room = rooms.get(roomId);

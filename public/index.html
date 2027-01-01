@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="description" content="Совместный просмотр видео: создайте комнату, отправьте друзьям ссылку — play, пауза и перемотка совпадают у всех синхронно.">
-  <meta name="theme-color" content="#090A0F">
+  <meta name="theme-color" content="#0B0D14">
   <!-- OG-превью — ключевой сценарий: ссылку на комнату отправляют друзьям -->
   <meta property="og:type" content="website">
   <meta property="og:title" content="TogetherWatch — совместный просмотр видео">
@@ -254,138 +254,180 @@
     </section>
 
     <!-- ======================= КОМНАТА ======================= -->
-    <section id="room" class="screen" hidden>
-      <!-- Шапка комнаты: стеклянная панель (id завязаны на app.js — не менять) -->
+    <section id="room" class="screen room-v2" hidden>
+      <!-- Компактная шапка комнаты (~56px): id завязаны на app.js — не менять -->
       <header class="room-header">
-        <button id="btn-leave-room" class="ghost room-back" title="Выйти из комнаты и вернуться на главную">← На главную</button>
-        <h2 class="room-title">Комната: <span id="room-code" class="code"></span></h2>
+        <div class="header-left">
+          <button id="btn-leave-room" class="btn-back" title="Выйти из комнаты и вернуться на главную">← На главную</button>
+          <div class="room-badge" title="Код комнаты">
+            <span class="rb-label">Комната</span>
+            <code id="room-code" class="code"></code>
+            <button id="btn-copy" class="btn-copy" type="button" title="Скопировать ссылку на комнату">Копировать ссылку</button>
+          </div>
+        </div>
         <div class="header-right">
-          <span id="conn-status" class="muted"></span>
-          <button id="btn-copy" class="ghost btn-copy" title="Скопировать ссылку на комнату">Копировать ссылку</button>
+          <div class="sync-chip" title="Статус синхронизации и пинг">
+            <span class="sync-dot" aria-hidden="true"></span>
+            <span id="conn-status" class="muted"></span>
+            <span id="ping-value" class="ping-value" hidden></span>
+          </div>
+          <div class="head-stat" title="Участники в комнате">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span id="head-count">0</span>
+          </div>
+          <button id="btn-add-video" class="btn-ghost small" type="button" hidden title="Добавить видео / сменить источник">＋ Видео</button>
+          <button id="btn-theater" class="btn-ghost small" type="button" aria-pressed="false" title="Режим кинотеатра: скрыть правую панель и расширить плеер">🎬 Кинотеатр</button>
         </div>
       </header>
 
       <div class="room-body">
         <main class="room-main">
           <div class="player-col">
-
-          <!-- Панель загрузки видео: видна создателю комнаты (есть hostToken) всегда —
-               пока видео нет, грузит первое; когда видео уже играет, каждое следующее
-               встает в очередь (queue) и включается автоматически. -->
-          <div id="upload-panel" class="card" hidden>
-            <div class="eq" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
-            <h3 class="panel-title gradient-text">Загрузка видео</h3>
-            <p class="muted" id="upload-hint">Видео в комнате ещё нет. Загрузить его может только создатель комнаты.</p>
-            <!-- Единая зона загрузки: клик ИЛИ перетаскивание файлов; загрузка
-                 стартует автоматически, прогресс — под зоной (.drop-active вешает app.js). -->
-            <label class="file-btn drop-zone" id="file-btn">
-              <input type="file" id="video-file" accept="video/*" multiple class="sr-only-file">
-              <svg class="file-ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>
-                <path d="M12 11.5v4.5M9.75 13.75h4.5"/>
-              </svg>
-              <span id="file-btn-text">Перетащите видео сюда или нажмите, чтобы выбрать</span>
-            </label>
-            <p id="file-chip" class="file-chip" hidden></p>
-            <progress id="upload-progress" max="100" value="0" hidden></progress>
-            <p id="upload-status" class="muted"></p>
-          </div>
-
-          <!-- Удалённое видео по ссылке (YouTube / ru.yummyani.me): хост или админ.
-               Сервер резолвит источник и проксирует HLS через /api/hls — ссылки
-               внешних CDN в браузер не отдаются (CSP media-src 'self'). -->
-          <div id="stream-panel" class="card stream-card" hidden>
-            <h3 class="panel-title gradient-text">Видео по ссылке</h3>
-            <form id="stream-form" class="stream-form" autocomplete="off">
-              <input id="stream-url" type="url" placeholder="Ссылка YouTube или ru.yummyani.me…" aria-label="Ссылка на видео">
-              <select id="stream-episode" hidden aria-label="Серия"></select>
-              <select id="stream-dubbing" hidden aria-label="Озвучка"></select>
-              <button id="btn-stream-set" type="submit" class="ghost btn-stream" title="Включить поток в комнате">▶ Включить</button>
-            </form>
-            <p id="stream-status" class="muted"></p>
-          </div>
-
-          <!-- Ожидание видео (для зрителей, пока хост не загрузил): пустое состояние с анимацией -->
-          <div id="waiting-video" class="card empty-state" hidden>
-            <div class="rings" aria-hidden="true"><span></span><span></span><span></span><b>▶</b></div>
-            <p class="empty-title gradient-text">Ждём видео</p>
-            <p class="muted">Хост ещё не загрузил видео. Как только он это сделает, плеер откроется у всех одновременно.</p>
-          </div>
-
-          <!-- Плеер: контролы встроены в видео как overlay-панель (скрывается при воспроизведении) -->
-          <div id="player-panel" hidden>
-            <div class="player-wrap" id="player-wrap">
-              <video id="video" playsinline preload="auto"></video>
-              <!-- Буферизация: спиннер, пока плеер ждёт данные -->
-              <div id="buffering" class="buffering" hidden><span class="buf-ring" aria-hidden="true"></span><span>Буферизация…</span></div>
-              <div class="player-overlay" id="player-overlay">
-                <div class="seek-wrap" id="seek-wrap">
-                  <input id="seek-bar" type="range" min="0" max="1000" value="0" step="1"
-                         title="Перемотка (←/→ ±5 с, ↑/↓ ±10 с)" aria-label="Позиция воспроизведения">
-                  <div id="seek-tooltip" hidden></div>
+            <div class="stage">
+              <!-- Формы загрузки: пока видео нет — внутри зоны ожидания (хост);
+                   когда видео играет — сворачиваются в выпадающую панель под
+                   кнопкой «＋ Видео» (класс .collapsed вешает app.js). -->
+              <div id="video-forms" class="video-forms">
+                <!-- Ожидание видео (для зрителей, пока хост не загрузил):
+                     пульсирующий индикатор в стиле кинозала -->
+                <div id="waiting-video" class="empty-state cinema-wait" hidden>
+                  <div class="rings" aria-hidden="true"><span></span><span></span><span></span><b>▶</b></div>
+                  <p class="empty-title gradient-text">Ждём видео</p>
+                  <p class="muted">Хост ещё не загрузил видео. Как только он это сделает, плеер откроется у всех одновременно.</p>
                 </div>
-                <div class="overlay-row">
-                  <button id="btn-play" class="icon-btn" title="Воспроизвести/пауза (Space)" aria-label="Воспроизвести">▶</button>
-                  <span id="time-label" class="time">0:00 / 0:00</span>
-                  <select id="rate-select" title="Скорость воспроизведения" aria-label="Скорость воспроизведения">
-                    <option value="0.5">0.5×</option>
-                    <option value="0.75">0.75×</option>
-                    <option value="1" selected>1×</option>
-                    <option value="1.25">1.25×</option>
-                    <option value="1.5">1.5×</option>
-                    <option value="2">2×</option>
-                  </select>
-                  <button id="btn-mute" class="icon-btn ghost" title="Звук (локально, не влияет на синхронизацию)" aria-label="Выключить звук">🔊</button>
-                  <input id="volume-slider" type="range" min="0" max="100" value="100" step="1" title="Громкость" aria-label="Громкость">
-                  <button id="btn-fullscreen" class="icon-btn" title="Полноэкранный режим (F)" aria-label="Полноэкранный режим">
-                    <svg class="ico-expand" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
-                    <svg class="ico-compress" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
-                  </button>
+
+                <!-- Панель загрузки видео: видна создателю комнаты (есть hostToken) всегда —
+                     пока видео нет, грузит первое; когда видео уже играет, каждое следующее
+                     встает в очередь (queue) и включается автоматически. -->
+                <section id="upload-panel" class="card panel upload-card" hidden>
+                  <div class="eq" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+                  <h3 class="panel-title gradient-text">Загрузка видео</h3>
+                  <p class="muted" id="upload-hint">Видео в комнате ещё нет. Загрузить его может только создатель комнаты.</p>
+                  <!-- Единая зона загрузки: клик ИЛИ перетаскивание файлов; загрузка
+                       стартует автоматически, прогресс — под зоной (.drop-active вешает app.js). -->
+                  <label class="file-btn drop-zone" id="file-btn">
+                    <input type="file" id="video-file" accept="video/*" multiple class="sr-only-file">
+                    <svg class="file-ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>
+                      <path d="M12 11.5v4.5M9.75 13.75h4.5"/>
+                    </svg>
+                    <span id="file-btn-text">Перетащите видео сюда или нажмите, чтобы выбрать</span>
+                  </label>
+                  <p id="file-chip" class="file-chip" hidden></p>
+                  <progress id="upload-progress" max="100" value="0" hidden></progress>
+                  <p id="upload-status" class="muted"></p>
+                </section>
+
+                <!-- Удалённое видео по ссылке (YouTube / ru.yummyani.me): хост или админ.
+                     Сервер резолвит источник и проксирует HLS через /api/hls — ссылки
+                     внешних CDN в браузер не отдаются (CSP media-src 'self'). -->
+                <section id="stream-panel" class="card panel stream-card" hidden>
+                  <h3 class="panel-title gradient-text">Видео по ссылке</h3>
+                  <form id="stream-form" class="stream-form" autocomplete="off">
+                    <input id="stream-url" type="url" placeholder="Ссылка YouTube или ru.yummyani.me…" aria-label="Ссылка на видео">
+                    <select id="stream-episode" hidden aria-label="Серия"></select>
+                    <select id="stream-dubbing" hidden aria-label="Озвучка"></select>
+                    <button id="btn-stream-set" type="submit" class="ghost btn-stream" title="Включить поток в комнате">▶ Включить</button>
+                  </form>
+                  <p id="stream-status" class="muted"></p>
+                </section>
+              </div>
+
+              <!-- Плеер: кастомная панель управления поверх видео (плавно скрывается в покое) -->
+              <div id="player-panel" class="player-panel" hidden>
+                <div class="player-wrap" id="player-wrap">
+                  <video id="video" playsinline preload="auto"></video>
+                  <!-- Буферизация: спиннер, пока плеер ждёт данные -->
+                  <div id="buffering" class="buffering" hidden><span class="buf-ring" aria-hidden="true"></span><span>Буферизация…</span></div>
+                  <div class="player-overlay" id="player-overlay">
+                    <div class="seek-wrap" id="seek-wrap">
+                      <!-- Полоса буфера: ширину обновляет app.js (#seek-buffer) -->
+                      <div class="seek-track" aria-hidden="true"><div id="seek-buffer" class="seek-buffer"></div></div>
+                      <input id="seek-bar" type="range" min="0" max="1000" value="0" step="1"
+                             title="Перемотка (←/→ ±5 с, ↑/↓ ±10 с)" aria-label="Позиция воспроизведения">
+                      <div id="seek-tooltip" hidden></div>
+                    </div>
+                    <div class="overlay-row">
+                      <button id="btn-back10" class="icon-btn ghost" type="button" title="Перемотка на 10 секунд назад" aria-label="Назад на 10 секунд">−10с</button>
+                      <button id="btn-play" class="icon-btn play-main" title="Воспроизвести/пауза (Space)" aria-label="Воспроизвести">▶</button>
+                      <button id="btn-fwd10" class="icon-btn ghost" type="button" title="Перемотка на 10 секунд вперёд" aria-label="Вперёд на 10 секунд">+10с</button>
+                      <span id="time-label" class="time">0:00 / 0:00</span>
+                      <span class="overlay-spacer"></span>
+                      <select id="rate-select" title="Скорость воспроизведения" aria-label="Скорость воспроизведения">
+                        <option value="0.5">0.5×</option>
+                        <option value="0.75">0.75×</option>
+                        <option value="1" selected>1×</option>
+                        <option value="1.25">1.25×</option>
+                        <option value="1.5">1.5×</option>
+                        <option value="2">2×</option>
+                      </select>
+                      <!-- Горячие клавиши: иконка-поповер (details раскрывается по клику) -->
+                      <details class="hotkeys-pop">
+                        <summary class="hk-icon" title="Горячие клавиши" aria-label="Горячие клавиши">⌨️</summary>
+                        <ul class="hotkeys-list">
+                          <li><kbd>Space</kbd> — пуск/пауза</li>
+                          <li><kbd>←</kbd>/<kbd>→</kbd> — ±5 с</li>
+                          <li><kbd>↑</kbd>/<kbd>↓</kbd> — ±10 с</li>
+                          <li><kbd>F</kbd> — во весь экран</li>
+                          <li>Клик по видео — пуск/пауза · 2×клик — во весь экран</li>
+                        </ul>
+                      </details>
+                      <button id="btn-mute" class="icon-btn ghost" title="Звук (локально, не влияет на синхронизацию)" aria-label="Выключить звук">🔊</button>
+                      <input id="volume-slider" type="range" min="0" max="100" value="100" step="1" title="Громкость" aria-label="Громкость">
+                      <button id="btn-fullscreen" class="icon-btn" title="Полноэкранный режим (F)" aria-label="Полноэкранный режим">
+                        <svg class="ico-expand" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+                        <svg class="ico-compress" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
 
-            <!-- Подпись о хосте: у зрителей контролы отключены -->
-            <p id="host-label" class="muted"></p>
-            <!-- Горячие клавиши свёрнуты в поповер, чтобы не засорять подпись под плеером -->
-            <details class="hotkeys-pop">
-              <summary>Горячие клавиши ⌨️</summary>
-              <ul class="hotkeys-list">
-                <li><kbd>Space</kbd> — пуск/пауза</li>
-                <li><kbd>←</kbd>/<kbd>→</kbd> — ±5 с</li>
-                <li><kbd>↑</kbd>/<kbd>↓</kbd> — ±10 с</li>
-                <li><kbd>F</kbd> — во весь экран</li>
-                <li>Клик по видео — пуск/пауза · 2×клик — во весь экран</li>
-              </ul>
-            </details>
-          </div>
+            <!-- Компактная строка под плеером: название, смена источника, буфер, хост -->
+            <div class="player-foot">
+              <span id="video-title" class="video-title muted" hidden></span>
+              <button id="btn-change-video" class="btn-ghost small" type="button" hidden title="Добавить видео / сменить источник">Сменить источник</button>
+              <span id="buffer-status" class="buffer-status" hidden><span class="bs-dot" aria-hidden="true"></span><span id="buffer-status-text">Буферизация…</span></span>
+              <p id="host-label" class="muted host-label"></p>
+            </div>
           </div><!-- /player-col -->
 
-          <!-- Чат комнаты: в главной колонке — занимает место, освободившееся от видео -->
-          <div class="card chat-card">
-            <h3 class="panel-title gradient-text">Чат</h3>
-            <div id="chat-log" class="chat-log" role="log" aria-live="polite"></div>
-            <form id="chat-form" class="chat-form" autocomplete="off">
-              <input id="chat-input" type="text" maxlength="500" placeholder="Сообщение…" aria-label="Сообщение в чат">
-              <button id="chat-send" type="submit" class="ghost btn-send" title="Отправить" aria-label="Отправить сообщение">➤</button>
-            </form>
-          </div>
+          <!-- Единый сайдбар взаимодействия: Чат / Очередь / Участники -->
+          <aside class="room-side">
+            <div class="tabs" role="tablist" aria-label="Панели комнаты">
+              <button id="tab-chat" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="panel-chat" data-panel="panel-chat">Чат</button>
+              <button id="tab-queue" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-queue" data-panel="panel-queue">Очередь <span id="queue-count" class="badge muted"></span></button>
+              <button id="tab-participants" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-participants" data-panel="panel-participants">Участники <span id="participants-count" class="badge muted"></span></button>
+            </div>
+
+            <div class="side-panel active" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat">
+              <div id="chat-log" class="chat-log" role="log" aria-live="polite"></div>
+              <form id="chat-form" class="chat-form" autocomplete="off">
+                <input id="chat-input" type="text" maxlength="500" placeholder="Сообщение…" aria-label="Сообщение в чат">
+                <button id="chat-send" type="submit" class="btn-send" title="Отправить" aria-label="Отправить сообщение">➤</button>
+              </form>
+            </div>
+
+            <!-- Очередь видео: хост/админы видят её всегда, гость — когда есть отложенные ролики -->
+            <div class="side-panel" id="panel-queue" role="tabpanel" aria-labelledby="tab-queue" hidden>
+              <div class="card queue-card side-card" id="queue-card" hidden>
+                <ul id="queue-list"></ul>
+                <button id="btn-queue-skip" class="ghost queue-skip" title="Пропустить текущее видео и начать первое из очереди">▶ Пропустить текущее</button>
+              </div>
+              <!-- Быстрое включение видео по ссылке прямо во вкладке (сервер: control:stream:set) -->
+              <form id="queue-add-form" class="queue-add" autocomplete="off" hidden>
+                <input id="queue-add-url" type="url" placeholder="Ссылка YouTube или ru.yummyani.me…" aria-label="Ссылка на видео">
+                <button type="submit" class="btn-ghost small" title="Включить видео по ссылке">▶ Включить</button>
+              </form>
+              <p id="queue-add-status" class="muted" hidden></p>
+            </div>
+
+            <div class="side-panel" id="panel-participants" role="tabpanel" aria-labelledby="tab-participants" hidden>
+              <ul id="participant-list" class="participant-list"></ul>
+            </div>
+          </aside>
         </main>
-
-        <aside class="room-side">
-          <div class="card side-card">
-            <h3 class="panel-title gradient-text">Участники <span id="participants-count" class="muted"></span></h3>
-            <ul id="participant-list"></ul>
-          </div>
-
-          <!-- Очередь видео: хост/админы видят её всегда, гость — когда есть отложенные ролики -->
-          <div class="card queue-card side-card" id="queue-card" hidden>
-            <h3 class="panel-title gradient-text">Очередь видео <span id="queue-count" class="muted"></span></h3>
-            <ul id="queue-list"></ul>
-            <button id="btn-queue-skip" class="ghost queue-skip" title="Пропустить текущее видео и начать первое из очереди">▶ Пропустить текущее</button>
-          </div>
-
-        </aside>
       </div>
 
       <p id="room-error" class="error room-error" hidden></p>

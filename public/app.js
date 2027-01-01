@@ -144,6 +144,23 @@ const streamDubbingEl = $('stream-dubbing');
 const btnStreamSetEl = $('btn-stream-set');
 const streamStatusEl = $('stream-status');
 
+// --- Элементы новой разметки комнаты (room v2). Существующие ID не менялись. ---
+const videoFormsEl = $('video-forms');
+const btnAddVideoEl = $('btn-add-video');
+const btnChangeVideoEl = $('btn-change-video');
+const btnTheaterEl = $('btn-theater');
+const btnBack10El = $('btn-back10');
+const btnFwd10El = $('btn-fwd10');
+const seekBufferEl = $('seek-buffer');
+const videoTitleEl = $('video-title');
+const bufferStatusEl = $('buffer-status');
+const bufferStatusTextEl = $('buffer-status-text');
+const pingValueEl = $('ping-value');
+const headCountEl = $('head-count');
+const queueAddFormEl = $('queue-add-form');
+const queueAddUrlEl = $('queue-add-url');
+const queueAddStatusEl = $('queue-add-status');
+
 // ---------------------- Утилиты ----------------------
 
 /** Человекочитаемый размер файла: «12.3 МБ», «820 КБ». */
@@ -409,6 +426,22 @@ function renderControls() {
   // Панель «видео по ссылке» — хосту и админам (сервер controlGuard те же роли).
   streamPanelEl.hidden = !can;
   btnStreamSetEl.disabled = !can;
+  // Room v2: быстрые ±10 с видны всем, но активны только управляющим.
+  btnBack10El.disabled = !can;
+  btnFwd10El.disabled = !can;
+  btnBack10El.title = can ? 'Перемотать на 10 с назад' : 'Управление только у хоста/админов';
+  btnFwd10El.title = can ? 'Перемотать на 10 вперёд' : 'Управление только у хоста/админов';
+  // Кнопки header «＋ Видео» / «Сменить видео» — только когда видео играет.
+  const playingNow = !!(S.hasVideo || (S.stream && S.stream.proxyUrl));
+  const canSource = can && playingNow;
+  btnAddVideoEl.hidden = !canSource;
+  btnChangeVideoEl.hidden = !canSource;
+  // Быстрое добавление ссылки во вкладке «Очередь» — управляющим.
+  queueAddFormEl.hidden = !can;
+  if (!can) {
+    queueAddStatusEl.hidden = true;
+    queueAddStatusEl.textContent = '';
+  }
 }
 
 function renderHostLabel() {
@@ -442,6 +475,8 @@ function renderParticipants() {
   lastParticipantsSig = sig;
   participantListEl.innerHTML = '';
   participantsCountEl.textContent = S.participants.length ? `(${S.participants.length})` : '';
+  // Счётчик «сейчас смотрят» в header комнаты.
+  headCountEl.textContent = String(S.participants.length);
 
   for (const p of S.participants) {
     const li = document.createElement('li');
@@ -575,6 +610,95 @@ btnQueueSkipEl.addEventListener('click', () => {
   if (S.socket) S.socket.emit('control:skip');
 });
 
+// ---------------------- Очередь: быстрое добавление ссылки (вкладка «Очередь») ----------------------
+
+queueAddFormEl.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const url = queueAddUrlEl.value.trim();
+  if (!url || !queueAddStatusEl) return;
+  if (!canManageQueue()) {
+    queueAddStatusEl.textContent = 'Добавлять в очередь может только хост.';
+    return;
+  }
+  // Серверного API «в очередь» нет — ссылка уходит как control:stream:set
+  // (хост сразу включает её). Честная подпись формы: «Включить сразу».
+  if (S.socket) S.socket.emit('control:stream:set', { url });
+  queueAddStatusEl.textContent = 'Добавлено — включается…';
+  queueAddUrlEl.value = '';
+});
+
+// ---------------------- Перемотка ±10с, режим кинотеатра, формы под кнопкой header ----------------------
+
+btnBack10El.addEventListener('click', () => {
+  if (!canControl() || !S.durationSec) return;
+  hostSeek(Math.max(0, (videoEl.currentTime - 10) * 1000));
+});
+btnFwd10El.addEventListener('click', () => {
+  if (!canControl() || !S.durationSec) return;
+  hostSeek(Math.min(S.durationSec * 1000, (videoEl.currentTime + 10) * 1000));
+});
+
+btnTheaterEl.addEventListener('click', () => {
+  const on = document.body.classList.toggle('theater');
+  btnTheaterEl.setAttribute('aria-pressed', String(on));
+});
+
+function toggleVideoForms(forceOpen) {
+  if (!videoFormsEl) return;
+  const collapsed = videoFormsEl.classList.contains('collapsed');
+  const open = forceOpen !== undefined ? forceOpen : collapsed;
+  videoFormsEl.classList.toggle('collapsed', !open);
+  // Открытая форма — фокус на поле ссылки, чтобы сразу можно было вставить URL.
+  if (open) streamUrlEl.focus();
+}
+
+btnAddVideoEl.addEventListener('click', () => toggleVideoForms());
+btnChangeVideoEl.addEventListener('click', () => toggleVideoForms());
+
+// ---------------------- Вкладки сайдбара: Чат / Очередь / Участники ----------------------
+
+const roomTabEls = Array.from(document.querySelectorAll('.room-side .tabs .tab'));
+const sidePanelEls = Array.from(document.querySelectorAll('.room-side .side-panel'));
+
+roomTabEls.forEach(tab => {
+  tab.addEventListener('click', () => {
+    const panelId = tab.getAttribute('data-panel');
+    roomTabEls.forEach(t => {
+      const active = t === tab;
+      t.classList.toggle('active', active);
+      t.setAttribute('aria-selected', String(active));
+    });
+    sidePanelEls.forEach(p => { p.hidden = p.id !== panelId; });
+  });
+});
+
+// ---------------------- Пинг-метрика (RTT в шапке комнаты) ----------------------
+// Аддитивный клиентский ping/pong: сервер отвечает socket.emit('client:pong', sentAt).
+// Никакой существующей логике не мешает — отдельная пара событий.
+
+let pingTimer = null;
+
+function startPingMeter(socket) {
+  stopPingMeter();
+  const onPong = (sentAt) => {
+    if (typeof sentAt !== 'number' || !pingValueEl) return;
+    const rtt = Math.max(0, Math.round(Date.now() - sentAt));
+    pingValueEl.textContent = `${rtt} мс`;
+    pingValueEl.hidden = false;
+  };
+  socket.on('client:pong', onPong);
+  pingTimer = setInterval(() => {
+    if (socket && socket.connected) socket.emit('client:ping', Date.now());
+  }, 5000);
+  S.pingOff = () => socket.off('client:pong', onPong);
+}
+
+function stopPingMeter() {
+  if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+  if (S.pingOff) { S.pingOff(); S.pingOff = null; }
+  if (pingValueEl) pingValueEl.hidden = true;
+}
+
 // ---------------------- Чат ----------------------
 
 function fmtChatTime(ts) {
@@ -616,6 +740,17 @@ function renderChat() {
   chatLogEl.innerHTML = '';
   for (const msg of S.chat) appendChatMessage(msg);
   chatLogEl.scrollTop = chatLogEl.scrollHeight;
+}
+
+/** Системная плашка в ленте чата (вход/выход/пауза/видео). Локальная — на сервер не пишется. */
+function sysNote(text) {
+  if (!chatLogEl || !text) return;
+  const div = document.createElement('div');
+  div.className = 'sys-note';
+  div.textContent = text;
+  const nearBottom = chatLogEl.scrollHeight - chatLogEl.scrollTop - chatLogEl.clientHeight < 80;
+  chatLogEl.appendChild(div);
+  if (nearBottom) chatLogEl.scrollTop = chatLogEl.scrollHeight;
 }
 
 chatFormEl.addEventListener('submit', (e) => {
@@ -660,6 +795,21 @@ function setHasVideo(hasVideo, videoInfo, stream) {
       : 'Видео в комнате ещё нет. Загрузить его может только создатель комнаты.';
   }
   playerPanelEl.hidden = !(hasVideo || hasStream);
+
+  // Room v2: формы сворачиваются в раскрывающуюся панель под кнопкой header,
+  // пока видео уже играет; название видео — под плеером.
+  const playingNow = !!(hasVideo || hasStream);
+  if (videoFormsEl) videoFormsEl.classList.toggle('collapsed', playingNow);
+  const canSource = canControl() && playingNow;
+  if (btnAddVideoEl) btnAddVideoEl.hidden = !canSource;
+  if (btnChangeVideoEl) btnChangeVideoEl.hidden = !canSource;
+  if (videoTitleEl) {
+    const t = hasStream
+      ? ((stream && stream.title) || '')
+      : ((videoInfo && (videoInfo.name || videoInfo.filename)) || '');
+    videoTitleEl.textContent = t;
+    videoTitleEl.hidden = !t;
+  }
 
   // Переключение носителя (файл ↔ удалённый поток): меняем источник video
   // только когда media по сути сменилась — повторные снапшоты не перезапускают.
@@ -869,6 +1019,8 @@ function connectSocket(roomId, name) {
   socket.on('connect', () => {
     connStatusEl.textContent = 'Подключено';
     connStatusEl.className = 'online';
+    // RTT-индикатор в шапке: измерение задержки через клиентский ping/pong.
+    startPingMeter(socket);
     // (Пере)подключаемся к комнате — сервер привяжет нового participantId к socket.id.
     // Хост-логика: если hostToken известен (создатель комнаты, в т.ч. после
     // перезагрузки страницы — токен восстанавливается из sessionStorage),
@@ -893,6 +1045,7 @@ function connectSocket(roomId, name) {
     if (!S.socket) return; // отключились намеренно (например, ошибка входа) — статус уже сброшен
     connStatusEl.textContent = 'Переподключение…';
     connStatusEl.className = 'reconnecting';
+    stopPingMeter();
   });
 
   // 'room:joined' возвращает participantId и isHost (а также начальный снапшот)
@@ -944,6 +1097,7 @@ function connectSocket(roomId, name) {
           S.participants.push(ev.participant);
           renderParticipants();
           showToast(`Новый участник: ${ev.participant.name || 'Гость'}`, 'join');
+          sysNote(`${ev.participant.name || 'Гость'} присоединился к комнате`);
         }
         break;
       case 'leave': {
@@ -954,12 +1108,14 @@ function connectSocket(roomId, name) {
         renderParticipants();
         const goneName = (ev.participant && ev.participant.name) || 'Гость';
         showToast(`Участник вышел: ${goneName}`, 'leave');
+        sysNote(`${goneName} покинул комнату`);
         break;
       }
       case 'video:ready':
         // Видео загрузили все — начинаем синхронно: применяем свежий снапшот.
         setHasVideo(true, ev.video || null, ev.stream || null);
         if (ev.skipped) showToast('Сейчас играет следующее видео из очереди', 'info');
+        sysNote(ev.skipped ? 'Хост пропустил очередь — включено следующее видео' : 'Включено новое видео');
         socket.emit('sync:request');
         break;
       case 'stream:ready':
@@ -968,6 +1124,7 @@ function connectSocket(roomId, name) {
         if (ev.stream) {
           setHasVideo(false, null, ev.stream);
           showToast(`Включено видео: ${ev.stream.title || 'поток'}`, 'info');
+          sysNote(`Хост включил видео: ${ev.stream.title || 'поток'}`);
         }
         socket.emit('sync:request');
         break;
@@ -1139,6 +1296,19 @@ function leaveRoom() {
   queueCountEl.textContent = '';
   queueCardEl.hidden = true;
   chatLogEl.innerHTML = '';
+  // Room v2: сброс новых индикаторов и вкладок при выходе из комнаты.
+  stopPingMeter();
+  if (headCountEl) headCountEl.textContent = '0';
+  hideBufferStatus();
+  if (videoTitleEl) { videoTitleEl.textContent = ''; videoTitleEl.hidden = true; }
+  if (videoFormsEl) videoFormsEl.classList.remove('collapsed');
+  if (btnTheaterEl) { btnTheaterEl.setAttribute('aria-pressed', 'false'); document.body.classList.remove('theater'); }
+  roomTabEls.forEach((t, i) => {
+    t.classList.toggle('active', i === 0);
+    t.setAttribute('aria-selected', String(i === 0));
+  });
+  sidePanelEls.forEach(p => { p.hidden = p.id !== 'panel-chat'; });
+  if (queueAddStatusEl) { queueAddStatusEl.hidden = true; queueAddStatusEl.textContent = ''; }
   roomEl.hidden = true;
   lobbyEl.hidden = false;
   btnCreate.disabled = false;
@@ -1317,7 +1487,7 @@ playerWrapEl.addEventListener('dblclick', (e) => {
 
 // События плеера: иконка play/pause + поведение overlay.
 videoEl.addEventListener('play', () => { updatePlayIcon(); scheduleOverlayHide(); });
-videoEl.addEventListener('pause', () => { updatePlayIcon(); showOverlayTemporarily(); });
+videoEl.addEventListener('pause', () => { updatePlayIcon(); showOverlayTemporarily(); if (S.hasVideo) sysNote('Воспроизведение приостановлено'); });
 videoEl.addEventListener('ended', () => { updatePlayIcon(); showOverlayTemporarily(); });
 
 function updatePlayIcon() {
@@ -1494,18 +1664,56 @@ function updateTimeLabel() {
   if (S.durationSec > 0 && !S.seeking && document.activeElement !== seekBarEl) {
     seekBarEl.value = String(Math.round((videoEl.currentTime / S.durationSec) * 1000));
   }
+  // Полоса буферизации на шкале времени (seek-buffer): до какой секунды загружено.
+  if (seekBufferEl && S.durationSec > 0) {
+    let bufEnd = 0;
+    try {
+      for (let i = 0; i < videoEl.buffered.length; i++) {
+        if (videoEl.buffered.start(i) <= videoEl.currentTime + 1 && videoEl.buffered.end(i) > bufEnd) {
+          bufEnd = videoEl.buffered.end(i);
+        }
+      }
+    } catch { /* buffered может быть недоступен */ }
+    seekBufferEl.style.width = `${Math.min(100, (bufEnd / S.durationSec) * 100)}%`;
+  }
 }
 
 // Буферизация (review-пункт V3): спиннер поверх плеера, пока ждём данные.
-videoEl.addEventListener('waiting', () => { bufferingEl.hidden = false; });
-videoEl.addEventListener('playing', () => { bufferingEl.hidden = true; });
-videoEl.addEventListener('canplay', () => { bufferingEl.hidden = true; });
+videoEl.addEventListener('waiting', () => {
+  bufferingEl.hidden = false;
+  // Статус-полоса в футере плеера: буферизация (ожидание).
+  if (bufferStatusEl && bufferStatusTextEl) {
+    bufferStatusTextEl.textContent = 'Буферизация…';
+    bufferStatusEl.classList.remove('ok', 'err');
+    bufferStatusEl.classList.add('warn');
+    bufferStatusEl.hidden = false;
+  }
+});
+videoEl.addEventListener('playing', () => { bufferingEl.hidden = true; hideBufferStatus(); });
+videoEl.addEventListener('canplay', () => { bufferingEl.hidden = true; hideBufferStatus(); });
+
+/** Скрыть статус-полосу буферизации в футере плеера (воспроизведение/ошибка). */
+function hideBufferStatus() {
+  if (!bufferStatusEl) return;
+  bufferStatusEl.hidden = true;
+  bufferStatusEl.classList.remove('warn', 'ok', 'err');
+}
+
+/** Показывать статус-полосу с текстом (ожидание/ошибка). */
+function showBufferStatus(text, cls) {
+  if (!bufferStatusEl || !bufferStatusTextEl) return;
+  bufferStatusTextEl.textContent = text;
+  bufferStatusEl.classList.remove('warn', 'ok', 'err');
+  if (cls) bufferStatusEl.classList.add(cls);
+  bufferStatusEl.hidden = false;
+}
 
 // Ошибки видео (review-пункт V3): сообщение по коду MediaError вместо одной фразы.
 videoEl.addEventListener('error', () => {
   bufferingEl.hidden = true;
   if (S.hls) return; // hls.js репортит фатальные ошибки потока сам (Hls.Events.ERROR)
   if (!S.hasVideo) return;
+  showBufferStatus('Ошибка воспроизведения', 'err');
   const code = videoEl.error ? videoEl.error.code : 0;
   const hint = {
     1: 'Воспроизведение прервано.',
